@@ -1,23 +1,10 @@
-use dart_core::dart_syntax::{
-    SemanticKind, SemanticMod, dart_overlay_semantic_tokens, pubspec_semantic_tokens,
-};
+use dart_core::dart_syntax::{DartToken, SemanticKind, SemanticMod};
 use openidea_plugin::host;
 use openidea_plugin::semantic_tokens::{Document, SemanticToken, SemanticTokens, TokenKind, TokenModifier};
 use openidea_plugin::{Position, Range};
 
-pub fn semantic_tokens(doc: &Document) -> Vec<SemanticToken> {
-    if !setting_bool("semanticHighlighting", true) {
-        return Vec::new();
-    }
-    let raw = if doc.path.ends_with("pubspec.yaml") || doc.path.ends_with("analysis_options.yaml") {
-        pubspec_semantic_tokens(&doc.text)
-    } else if doc.language == "dart" || doc.path.ends_with(".dart") {
-        dart_overlay_semantic_tokens(&doc.text, setting_bool("highlightFunctionCalls", true))
-    } else {
-        return Vec::new();
-    };
-
-    raw.into_iter()
+fn to_semantic_tokens(raw: &[DartToken]) -> Vec<SemanticToken> {
+    raw.iter()
         .map(|tok| {
             let mut st = SemanticToken::new(
                 Range::new(
@@ -26,8 +13,8 @@ pub fn semantic_tokens(doc: &Document) -> Vec<SemanticToken> {
                 ),
                 map_kind(tok.kind),
             );
-            for m in tok.modifiers {
-                st = st.modifier(map_modifier(m));
+            for m in &tok.modifiers {
+                st = st.modifier(map_modifier(*m));
             }
             st
         })
@@ -82,12 +69,20 @@ fn map_modifier(m: SemanticMod) -> TokenModifier {
     }
 }
 
-pub fn provide(doc: &Document) -> Vec<SemanticToken> {
-    semantic_tokens(doc)
-}
-
 impl SemanticTokens for crate::DartPlugin {
     fn semantic_tokens(&mut self, doc: &Document) -> Vec<SemanticToken> {
-        provide(doc)
+        if !setting_bool("semanticHighlighting", true) {
+            return Vec::new();
+        }
+        if doc.path.ends_with("pubspec.yaml") || doc.path.ends_with("analysis_options.yaml") {
+            let raw = self.cached_pubspec_tokens(&doc.path, doc.version, &doc.text);
+            to_semantic_tokens(raw)
+        } else if doc.language == "dart" || doc.path.ends_with(".dart") {
+            let highlight_calls = setting_bool("highlightFunctionCalls", true);
+            let raw = self.cached_dart_tokens(&doc.path, doc.version, &doc.text, highlight_calls);
+            to_semantic_tokens(raw)
+        } else {
+            Vec::new()
+        }
     }
 }

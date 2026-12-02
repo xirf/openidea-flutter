@@ -8,12 +8,33 @@ mod mcp;
 mod views;
 
 use dart_core::cli::{DeviceEntry, DoctorSection, EmulatorEntry};
+use dart_core::dart_syntax::{DartToken, RunnableEntry, find_runnables, flutter_overlay_semantic_tokens};
+use dart_core::flutter_catalog::{
+    FlutterColorMatch, FlutterIconMatch, find_flutter_colors, find_flutter_icons,
+};
+use dart_core::flutter_widgets::{
+    ClosingLabel, WidgetSpan, closing_labels_from, scan_widget_calls_with_index,
+    widget_at_cursor_in,
+};
 use dart_core::pubspec::Pubspec;
 use dart_core::test_json::TestJsonParser;
+use dart_core::{DocCache, LineIndex, TextPos};
 use openidea_plugin::{
     ConsoleRule, Context, Error, Event, EventKind, Invocation, Plugin, host, register_plugin,
 };
 use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct FlutterDocScan {
+    pub line_index: Option<LineIndex>,
+    pub widget_calls: Option<Vec<WidgetSpan>>,
+    pub runnables: Option<Vec<RunnableEntry>>,
+    pub colors: Option<Vec<FlutterColorMatch>>,
+    pub icons: Option<Vec<FlutterIconMatch>>,
+    pub imports: Option<Vec<(u32, String)>>,
+    pub pubspec: Option<Pubspec>,
+    pub flutter_tokens: Option<Vec<DartToken>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlutterGenSymbol {
@@ -34,6 +55,7 @@ pub struct FlutterPlugin {
     pub pubspec_cache: HashMap<String, Option<Pubspec>>,
     pub asset_cache: HashMap<String, Vec<String>>,
     pub flutter_gen_cache: HashMap<String, Vec<FlutterGenSymbol>>,
+    pub doc_cache: DocCache<FlutterDocScan>,
 }
 
 impl FlutterPlugin {
@@ -123,6 +145,70 @@ impl FlutterPlugin {
 
         self.flutter_gen_cache.insert(root, symbols.clone());
         symbols
+    }
+
+    pub fn cached_runnables(&mut self, path: &str, version: u64, text: &str) -> &[RunnableEntry] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.runnables.get_or_insert_with(|| find_runnables(text))
+    }
+
+    pub fn cached_colors(&mut self, path: &str, version: u64, text: &str) -> &[FlutterColorMatch] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.colors.get_or_insert_with(|| find_flutter_colors(text))
+    }
+
+    pub fn cached_icons(&mut self, path: &str, version: u64, text: &str) -> &[FlutterIconMatch] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.icons.get_or_insert_with(|| find_flutter_icons(text))
+    }
+
+    pub fn cached_widget_at_cursor(
+        &mut self,
+        path: &str,
+        version: u64,
+        text: &str,
+        pos: TextPos,
+    ) -> Option<WidgetSpan> {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        let idx = entry.line_index.get_or_insert_with(|| LineIndex::new(text));
+        let calls = entry
+            .widget_calls
+            .get_or_insert_with(|| scan_widget_calls_with_index(text, idx));
+        widget_at_cursor_in(text, idx, calls, pos)
+    }
+
+    pub fn cached_closing_labels(
+        &mut self,
+        path: &str,
+        version: u64,
+        text: &str,
+        min_lines: u32,
+    ) -> Vec<ClosingLabel> {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        let idx = entry.line_index.get_or_insert_with(|| LineIndex::new(text));
+        let calls = entry
+            .widget_calls
+            .get_or_insert_with(|| scan_widget_calls_with_index(text, idx));
+        closing_labels_from(text, idx, calls, min_lines)
+    }
+
+    pub fn cached_imports(&mut self, path: &str, version: u64, text: &str) -> &[(u32, String)] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry
+            .imports
+            .get_or_insert_with(|| editor::collect_import_statements(text))
+    }
+
+    pub fn cached_doc_pubspec(&mut self, path: &str, version: u64, text: &str) -> &Pubspec {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.pubspec.get_or_insert_with(|| Pubspec::parse(text))
+    }
+
+    pub fn cached_flutter_tokens(&mut self, path: &str, version: u64, text: &str) -> &[DartToken] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry
+            .flutter_tokens
+            .get_or_insert_with(|| flutter_overlay_semantic_tokens(text))
     }
 }
 
@@ -300,6 +386,7 @@ register_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::diagnostics::DiagnosticsProvider;
     use openidea_plugin::hover::HoverProvider;
     use openidea_plugin::inlay_hints::{Document as InlayDoc, InlayHints};
     use openidea_plugin::language_features::{Document as LfDoc, LanguageFeatures};
@@ -857,5 +944,96 @@ abstract final class FontFamily {
         };
         let items_after = plugin.completion(&imported, Position::new(3, 20), None);
         assert!(!items_after.iter().any(|i| i.label == "Assets"));
+
+        // Verify collect_import_statements line tracking across block comments + multiple imports
+        let multi_comment_src = "\
+/*
+ * Header license
+ * line 3
+ */
+import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
+
+Widget f() => Assets
+";
+        let comment_items = plugin.completion(
+            &Document {
+                path: "/app/lib/commented.dart".into(),
+                language: "dart".into(),
+                version: 1,
+                text: multi_comment_src.into(),
+            },
+            Position::new(7, 20),
+            None,
+        );
+        let comment_assets = comment_items.iter().find(|i| i.label == "Assets").unwrap();
+        assert_eq!(comment_assets.additional_edits[0].range.start, Position::new(6, 0));
+    }
+
+    #[test]
+    fn caches_document_scans_across_flutter_providers_and_invalidates_on_version() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.add_file(
+            "pubspec.yaml",
+            "name: my_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+        host.set_setting("closingLabels", "true");
+
+        let mut plugin = FlutterPlugin::default();
+        let doc = Document {
+            path: "/app/lib/cached_widget.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: SAMPLE_WIDGET.into(),
+        };
+        let lf_doc = LfDoc {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let inlay_doc = InlayDoc {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let tok_doc = openidea_plugin::semantic_tokens::Document {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+
+        assert_eq!(plugin.colors(&lf_doc).len(), 1);
+        assert!(plugin.hover(&doc, Position::new(10, 10)).is_some());
+        assert_eq!(plugin.line_markers(&doc).len(), 1);
+        assert!(plugin.diagnostics(&doc).is_empty());
+        assert!(!plugin.inlay_hints(&inlay_doc, Range::new(Position::new(0, 0), Position::new(20, 0))).is_empty());
+        let actions_a = plugin.code_actions(&doc, Range::new(Position::new(9, 14), Position::new(9, 14)));
+        let actions_b = plugin.code_actions(&doc, Range::new(Position::new(7, 14), Position::new(7, 14)));
+        assert!(!actions_b.is_empty());
+        let pad_action = actions_a.into_iter().find(|a| a.title == "Wrap with Padding").unwrap();
+        assert!(plugin.resolve_code_action(&doc, pad_action).is_ok());
+        assert!(plugin.code_lenses(&lf_doc).is_empty());
+        assert!(plugin.gutter_actions(&lf_doc).is_empty());
+        assert!(!plugin.semantic_tokens(&tok_doc).is_empty());
+
+        let (hits, misses) = plugin.doc_cache.stats();
+        assert_eq!(misses, 1);
+        assert!(hits >= 8, "expected at least 8 cache hits, got {hits}");
+
+        // Version bump invalidates cached scans and returns updated colors
+        let v2_lf = LfDoc {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: 2,
+            text: "Container(color: Colors.red, child: const Icon(Icons.home))".into(),
+        };
+        let colors_v2 = plugin.colors(&v2_lf);
+        assert_eq!(colors_v2.len(), 1);
+        assert!(colors_v2[0].red > 0.9);
+        assert_eq!(plugin.doc_cache.stats().1, 2);
     }
 }
