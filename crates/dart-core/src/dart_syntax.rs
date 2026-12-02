@@ -1135,14 +1135,37 @@ pub fn sort_dart_imports(text: &str) -> Option<(TextSpan, String)> {
     Some((LineIndex::new(text).span(text, block_start, block_end), formatted))
 }
 
-/// Converts a single-statement `{ return expr; }` body on `line` to `=> expr;`,
-/// or an expression body `=> expr;` on `line` to a `{ return expr; }` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallableBodyKind {
+    Declaration,
+    Anonymous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrowDelim {
+    Paren,
+    Bracket,
+    Brace,
+    SwitchBrace,
+}
+
+/// Converts a single-statement `{ return expr; }` body on `line` to `=> expr;`
+/// (or `=> expr` for anonymous functions), or an expression body `=> expr;`
+/// on `line` to a `{ return expr; }` block.
 pub fn toggle_expression_body(text: &str, line: u32) -> Option<(&'static str, TextSpan, String)> {
     let idx = LineIndex::new(text);
-    if let Some(res) = block_to_arrow(text, &idx, line) {
-        return Some(res);
+    match (block_to_arrow(text, &idx, line), arrow_to_block(text, &idx, line)) {
+        (Some(block_res), Some(arrow_res)) => {
+            if arrow_res.1.start >= block_res.1.start && arrow_res.1.end <= block_res.1.end {
+                Some(arrow_res)
+            } else {
+                Some(block_res)
+            }
+        }
+        (Some(block_res), None) => Some(block_res),
+        (None, Some(arrow_res)) => Some(arrow_res),
+        (None, None) => None,
     }
-    arrow_to_block(text, &idx, line)
 }
 
 fn block_to_arrow(
@@ -1188,9 +1211,6 @@ fn block_to_arrow(
     }
 
     for (open, close) in candidates {
-        if !is_callable_body_prefix(text, open) {
-            continue;
-        }
         if contains_comment(bytes, open + 1, close) {
             continue;
         }
@@ -1208,10 +1228,22 @@ fn block_to_arrow(
         if expr.is_empty() || has_top_level_semicolon(after_ret.trim()) {
             continue;
         }
+        let Some(kind) = classify_callable_body_prefix(text, open) else {
+            continue;
+        };
+        let replacement = match kind {
+            CallableBodyKind::Declaration => format!("=> {expr};"),
+            CallableBodyKind::Anonymous => {
+                if !is_safe_anonymous_arrow_terminator(bytes, close + 1) {
+                    continue;
+                }
+                format!("=> {expr}")
+            }
+        };
         return Some((
             "Convert to expression body",
             idx.span(text, open, close + 1),
-            format!("=> {expr};"),
+            replacement,
         ));
     }
     None
@@ -1225,6 +1257,7 @@ fn arrow_to_block(
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut delim_stack: Vec<ArrowDelim> = Vec::new();
 
     while i + 1 < len {
         let b = bytes[i];
@@ -1244,76 +1277,444 @@ fn arrow_to_block(
             continue;
         }
         if b == b'=' && bytes[i + 1] == b'>' {
-            if is_callable_body_prefix(text, i)
-                && let Some(semi) = find_arrow_body_semicolon(bytes, i + 2)
-                && !contains_comment(bytes, i, semi + 1)
-            {
-                let start_line = idx.pos_at(text, i).line;
-                let end_line = idx.pos_at(text, semi).line;
-                if start_line <= line && line <= end_line {
-                    let expr = text[i + 2..semi].trim();
-                    if !expr.is_empty() {
-                        let line_start = text[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
-                        let indent: String = text[line_start..i]
-                            .chars()
-                            .take_while(|c| *c == ' ' || *c == '\t')
-                            .collect();
-                        let replacement = format!("{{\n{indent}  return {expr};\n{indent}}}");
-                        return Some((
-                            "Convert to block body",
-                            idx.span(text, i, semi + 1),
-                            replacement,
-                        ));
+            let start_line = idx.pos_at(text, i).line;
+            if start_line > line {
+                break;
+            }
+            if let Some(kind) = classify_callable_body_prefix(text, i) {
+                let bounds = match kind {
+                    CallableBodyKind::Declaration => {
+                        find_arrow_body_semicolon(bytes, i + 2).map(|semi| (semi, semi + 1))
+                    }
+                    CallableBodyKind::Anonymous => {
+                        if delim_stack.last() == Some(&ArrowDelim::SwitchBrace)
+                            && is_switch_arm_head(text, i)
+                        {
+                            None
+                        } else {
+                            find_anonymous_arrow_body_end(bytes, i + 2).map(|end| {
+                                let mut replace_end = end;
+                                while replace_end > i + 2
+                                    && matches!(bytes[replace_end - 1], b' ' | b'\t')
+                                {
+                                    replace_end -= 1;
+                                }
+                                (end, replace_end)
+                            })
+                        }
+                    }
+                };
+                if let Some((expr_end, replace_end)) = bounds
+                    && !contains_comment(bytes, i, expr_end)
+                {
+                    let end_line = idx.pos_at(text, expr_end.saturating_sub(1).max(i)).line;
+                    if start_line <= line && line <= end_line {
+                        let expr = text[i + 2..expr_end].trim();
+                        if !expr.is_empty() {
+                            let line_start = text[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                            let indent: String = text[line_start..i]
+                                .chars()
+                                .take_while(|c| *c == ' ' || *c == '\t')
+                                .collect();
+                            let replacement = format!("{{\n{indent}  return {expr};\n{indent}}}");
+                            return Some((
+                                "Convert to block body",
+                                idx.span(text, i, replace_end),
+                                replacement,
+                            ));
+                        }
                     }
                 }
             }
             i += 2;
             continue;
         }
+        match b {
+            b'(' => delim_stack.push(ArrowDelim::Paren),
+            b')' => {
+                if delim_stack.last() == Some(&ArrowDelim::Paren) {
+                    delim_stack.pop();
+                }
+            }
+            b'[' => delim_stack.push(ArrowDelim::Bracket),
+            b']' => {
+                if delim_stack.last() == Some(&ArrowDelim::Bracket) {
+                    delim_stack.pop();
+                }
+            }
+            b'{' => {
+                let kind = if is_switch_brace(text, i) {
+                    ArrowDelim::SwitchBrace
+                } else {
+                    ArrowDelim::Brace
+                };
+                delim_stack.push(kind);
+            }
+            b'}' => {
+                if matches!(
+                    delim_stack.last(),
+                    Some(ArrowDelim::Brace | ArrowDelim::SwitchBrace)
+                ) {
+                    delim_stack.pop();
+                }
+            }
+            _ => {}
+        }
         i += 1;
     }
     None
 }
 
-fn is_callable_body_prefix(text: &str, body_start: usize) -> bool {
-    let mut prefix = text[..body_start].trim_end();
-    if prefix.ends_with("async*") || prefix.ends_with("sync*") {
+fn mask_comments_and_strings(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let mut j = i + 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            out[i..j].fill(b' ');
+            i = j;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let j = skip_block_comment(bytes, i);
+            out[i..j].fill(b' ');
+            i = j;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            let end = scan_string(bytes, i, b, raw);
+            let inner_end = if end > i + 1 && bytes[end - 1] == b {
+                end - 1
+            } else {
+                end
+            };
+            if inner_end > i + 1 {
+                out[i + 1..inner_end].fill(b' ');
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn ends_with_word(s: &str, word: &str) -> bool {
+    s.strip_suffix(word)
+        .is_some_and(|rest| rest.bytes().last().is_none_or(|b| !is_ident_continue(b) && b != b'.'))
+}
+
+fn trailing_ident(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && is_ident_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start == bytes.len() || !is_ident_start(bytes[start]) {
+        return None;
+    }
+    Some((&s[..start], &s[start..]))
+}
+
+fn matching_angle_backwards(bytes: &[u8], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = close;
+    loop {
+        match bytes[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            b';' => return None,
+            _ => {}
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
+fn is_operator_declaration_prefix(before_paren: &str) -> bool {
+    const OPERATORS: &[&str] = &[
+        "[]=", ">>>", "~/", "<<", ">>", "<=", ">=", "==", "[]", "+", "-", "*", "/", "%", "<", ">",
+        "&", "^", "|", "~",
+    ];
+    for op in OPERATORS {
+        if let Some(rest) = before_paren.strip_suffix(op)
+            && ends_with_word(rest.trim_end(), "operator")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_callable_reserved_word(w: &str) -> bool {
+    matches!(
+        w,
+        "assert"
+            | "break"
+            | "case"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "enum"
+            | "extends"
+            | "false"
+            | "final"
+            | "finally"
+            | "in"
+            | "is"
+            | "new"
+            | "null"
+            | "rethrow"
+            | "super"
+            | "this"
+            | "true"
+            | "try"
+            | "var"
+            | "void"
+            | "with"
+    )
+}
+
+fn is_safe_anonymous_arrow_terminator(bytes: &[u8], after_close: usize) -> bool {
+    let next = skip_ws_and_comments_bytes(bytes, after_close);
+    matches!(
+        bytes.get(next),
+        None | Some(b')' | b',' | b';' | b']' | b'}' | b':')
+    )
+}
+
+fn is_switch_brace(text: &str, brace_pos: usize) -> bool {
+    let before = text[..brace_pos].trim_end();
+    if !before.ends_with(')') && !before.ends_with('/') {
         return false;
     }
+    let masked = mask_comments_and_strings(before);
+    let trimmed = masked.trim_end();
+    if !trimmed.ends_with(')') {
+        return false;
+    }
+    let Some(open_paren) = matching_paren_backwards(trimmed.as_bytes(), trimmed.len() - 1) else {
+        return false;
+    };
+    ends_with_word(trimmed[..open_paren].trim_end(), "switch")
+}
+
+fn is_switch_arm_head(text: &str, arrow_pos: usize) -> bool {
+    let masked = mask_comments_and_strings(&text[..arrow_pos]);
+    let mut prefix = masked.trim_end();
     if let Some(rest) = prefix.strip_suffix("async")
-        && rest.chars().last().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        && rest.bytes().last().is_none_or(|b| !is_ident_continue(b) && b != b'.')
+    {
+        prefix = rest.trim_end();
+    }
+    let Some(open_paren) = prefix
+        .ends_with(')')
+        .then(|| matching_paren_backwards(prefix.as_bytes(), prefix.len() - 1))
+        .flatten()
+    else {
+        return false;
+    };
+    let mut head = prefix[..open_paren].trim_end();
+    if head.ends_with('>') && !head.ends_with("=>") {
+        let Some(open_angle) = matching_angle_backwards(head.as_bytes(), head.len() - 1) else {
+            return false;
+        };
+        head = head[..open_angle].trim_end();
+    }
+    matches!(head.as_bytes().last(), Some(b'{' | b','))
+}
+
+fn classify_callable_body_prefix(text: &str, body_start: usize) -> Option<CallableBodyKind> {
+    let masked = mask_comments_and_strings(&text[..body_start]);
+    let mut prefix = masked.trim_end();
+    if prefix
+        .strip_suffix("async*")
+        .or_else(|| prefix.strip_suffix("sync*"))
+        .is_some_and(|rest| rest.bytes().last().is_none_or(|b| !is_ident_continue(b)))
+    {
+        return None;
+    }
+    if let Some(rest) = prefix.strip_suffix("async")
+        && rest.bytes().last().is_none_or(|b| !is_ident_continue(b) && b != b'.')
+        && !ends_with_word(rest.trim_end(), "get")
     {
         prefix = rest.trim_end();
     }
     if prefix.ends_with(')') {
-        // Reject control-flow conditions like `if (...)`, `while (...)`, `for (...)`, `switch (...)`, `catch (...)`
-        if let Some(open_paren) = matching_paren_backwards(prefix.as_bytes(), prefix.len() - 1) {
-            let before_paren = prefix[..open_paren].trim_end();
-            let kw = before_paren
-                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .next()
-                .unwrap_or("");
-            if matches!(kw, "if" | "while" | "for" | "switch" | "catch" | "when") {
-                return false;
-            }
-            return true;
+        let open_paren = matching_paren_backwards(prefix.as_bytes(), prefix.len() - 1)?;
+        let before_paren = prefix[..open_paren].trim_end();
+        if is_operator_declaration_prefix(before_paren) {
+            return Some(CallableBodyKind::Declaration);
         }
-        return false;
+        let head = if before_paren.ends_with('>') && !before_paren.ends_with("=>") {
+            let open_angle =
+                matching_angle_backwards(before_paren.as_bytes(), before_paren.len() - 1)?;
+            before_paren[..open_angle].trim_end()
+        } else {
+            before_paren
+        };
+        if head.is_empty() || head.ends_with("=>") {
+            return Some(CallableBodyKind::Anonymous);
+        }
+        if let Some((before_ident, ident)) = trailing_ident(head) {
+            if matches!(ident, "if" | "while" | "for" | "switch" | "catch" | "when") {
+                return None;
+            }
+            if matches!(ident, "return" | "throw" | "else") {
+                return Some(CallableBodyKind::Anonymous);
+            }
+            if ident == "yield" {
+                let before_kw = before_ident.trim_end();
+                if before_kw.is_empty() || before_kw.ends_with(['{', '}', ';', ':', ')']) {
+                    return Some(CallableBodyKind::Anonymous);
+                }
+            }
+            if is_non_callable_reserved_word(ident) {
+                return None;
+            }
+            if let Some(before_dot) = before_ident.trim_end().strip_suffix('.')
+                && trailing_ident(before_dot.trim_end())
+                    .is_some_and(|(_, recv)| matches!(recv, "super" | "this"))
+            {
+                return None;
+            }
+            return Some(CallableBodyKind::Declaration);
+        }
+        return match head.as_bytes().last().copied() {
+            Some(b'(' | b',' | b':' | b'=' | b'?' | b'[' | b'{') => {
+                Some(CallableBodyKind::Anonymous)
+            }
+            Some(b')') => {
+                let head_open = matching_paren_backwards(head.as_bytes(), head.len() - 1)?;
+                let (_, kw) = trailing_ident(head[..head_open].trim_end())?;
+                if matches!(kw, "if" | "for") {
+                    Some(CallableBodyKind::Anonymous)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
     }
+
     // Check getter: `... get foo`
-    let mut parts = prefix.split_whitespace().rev();
-    let Some(ident) = parts.next() else {
-        return false;
-    };
-    let Some(kw) = parts.next() else {
-        return false;
-    };
-    kw == "get"
-        && ident
-            .bytes()
-            .next()
-            .is_some_and(is_ident_start)
-        && ident.bytes().all(is_ident_continue)
+    let (before_ident, ident) = trailing_ident(prefix)?;
+    if matches!(
+        ident,
+        "if" | "while" | "for" | "switch" | "catch" | "when" | "return" | "throw" | "else" | "yield"
+    ) || is_non_callable_reserved_word(ident)
+    {
+        return None;
+    }
+    if ends_with_word(before_ident.trim_end(), "get") {
+        Some(CallableBodyKind::Declaration)
+    } else {
+        None
+    }
+}
+
+fn find_anonymous_arrow_body_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut dk = 0usize;
+    let mut ternary_depth = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            i = scan_string(bytes, i, b, raw);
+            continue;
+        }
+        match b {
+            b'(' => dp += 1,
+            b')' => {
+                if dp == 0 && db == 0 && dk == 0 {
+                    return Some(i);
+                }
+                if dp == 0 {
+                    return None;
+                }
+                dp -= 1;
+            }
+            b'{' => db += 1,
+            b'}' => {
+                if dp == 0 && db == 0 && dk == 0 {
+                    return Some(i);
+                }
+                if db == 0 {
+                    return None;
+                }
+                db -= 1;
+            }
+            b'[' => dk += 1,
+            b']' => {
+                if dp == 0 && db == 0 && dk == 0 {
+                    return Some(i);
+                }
+                if dk == 0 {
+                    return None;
+                }
+                dk -= 1;
+            }
+            b'?' if dp == 0 && db == 0 && dk == 0 => {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    i += 2;
+                    continue;
+                }
+                if !matches!(bytes.get(i + 1), Some(b'.' | b'[')) {
+                    let next = skip_ws_and_comments_bytes(bytes, i + 1);
+                    if !matches!(
+                        bytes.get(next),
+                        None | Some(b')' | b',' | b';' | b']' | b'}' | b':')
+                    ) {
+                        ternary_depth += 1;
+                    }
+                }
+            }
+            b':' if dp == 0 && db == 0 && dk == 0 => {
+                if ternary_depth > 0 {
+                    ternary_depth -= 1;
+                } else {
+                    return Some(i);
+                }
+            }
+            b',' | b';' if dp == 0 && db == 0 && dk == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    if dp == 0 && db == 0 && dk == 0 {
+        Some(len)
+    } else {
+        None
+    }
 }
 
 fn matching_paren_backwards(bytes: &[u8], close: usize) -> Option<usize> {
@@ -1700,6 +2101,13 @@ import 'a.dart';
         assert!(sort_dart_imports(with_comment).is_none());
     }
 
+    fn apply_span_edit(src: &str, span: TextSpan, replacement: &str) -> String {
+        let idx = LineIndex::new(src);
+        let start = idx.offset_at(src, span.start);
+        let end = idx.offset_at(src, span.end);
+        format!("{}{}{}", &src[..start], replacement, &src[end..])
+    }
+
     #[test]
     fn toggles_expression_and_block_bodies() {
         let block_src = "\
@@ -1736,5 +2144,186 @@ class Foo {
 
         let (_, _, sq_rep) = toggle_expression_body(arrow_src, 2).unwrap();
         assert_eq!(sq_rep, "{\n    return x * x;\n  }");
+    }
+
+    #[test]
+    fn preserves_anonymous_functions_and_distinguishes_declarations() {
+        // Exact callback-in-argument repro from PR #435 review
+        let callback_src = "\
+List<int> twice(List<int> xs) {
+  return xs.map((n) {
+    return n * 2;
+  }).toList();
+}
+";
+        let (title, span, rep) = toggle_expression_body(callback_src, 2).unwrap();
+        assert_eq!(title, "Convert to expression body");
+        assert_eq!(rep, "=> n * 2");
+        assert_eq!(
+            apply_span_edit(callback_src, span, &rep),
+            "\
+List<int> twice(List<int> xs) {
+  return xs.map((n) => n * 2).toList();
+}
+"
+        );
+
+        // Declaration controls emit semicolon
+        let decls_src = "\
+class Foo {
+  int get value {
+    return 42;
+  }
+
+  Future<int> get asyncVal async {
+    return 7;
+  }
+
+  T id<T>(T x) {
+    return x;
+  }
+
+  Foo operator +(Foo other) {
+    return other;
+  }
+
+  factory Foo.create() {
+    return Foo._();
+  }
+
+  void outer() {
+    int local(int x) {
+      return x + 1;
+    }
+  }
+}
+";
+        for line in [2, 6, 10, 14, 18, 23] {
+            let (title, _, rep) = toggle_expression_body(decls_src, line).unwrap();
+            assert_eq!(title, "Convert to expression body", "line {line}");
+            assert!(rep.ends_with(';'), "expected semicolon on line {line}: {rep}");
+        }
+
+        // Named argument callback
+        let named_arg = "\
+Widget build() {
+  return ListView.builder(
+    itemBuilder: (context, i) {
+      return Text('$i');
+    },
+  );
+}
+";
+        let (_, span, rep) = toggle_expression_body(named_arg, 3).unwrap();
+        assert_eq!(rep, "=> Text('$i')");
+        assert_eq!(
+            apply_span_edit(named_arg, span, &rep),
+            "\
+Widget build() {
+  return ListView.builder(
+    itemBuilder: (context, i) => Text('$i'),
+  );
+}
+"
+        );
+
+        // Async callback & comments before parameter list
+        let commented_cb = "\
+Future<void> run(List<int> xs) async {
+  await Future.wait(xs.map(
+    // mapper
+    (n) /* async */ async {
+      return n + 1;
+    },
+  ));
+}
+";
+        let (_, span, rep) = toggle_expression_body(commented_cb, 4).unwrap();
+        assert_eq!(rep, "=> n + 1");
+        assert_eq!(
+            apply_span_edit(commented_cb, span, &rep),
+            "\
+Future<void> run(List<int> xs) async {
+  await Future.wait(xs.map(
+    // mapper
+    (n) /* async */ async => n + 1,
+  ));
+}
+"
+        );
+
+        // Variable-assigned, generic, returned, arrow-returned, and collection-if closures
+        let closures = [
+            (
+                "final fn = (int x) {\n  return x * 2;\n};\n",
+                1,
+                "final fn = (int x) => x * 2;\n",
+            ),
+            (
+                "final id = <T>(T x) {\n  return x;\n};\n",
+                1,
+                "final id = <T>(T x) => x;\n",
+            ),
+            (
+                "Function make(int a) {\n  return (int b) {\n    return a + b;\n  };\n}\n",
+                2,
+                "Function make(int a) {\n  return (int b) => a + b;\n}\n",
+            ),
+            (
+                "Function make(int a) => (int b) {\n  return a + b;\n};\n",
+                1,
+                "Function make(int a) => (int b) => a + b;\n",
+            ),
+            (
+                "final fns = [if (cond) (int x) {\n  return x;\n}];\n",
+                1,
+                "final fns = [if (cond) (int x) => x];\n",
+            ),
+        ];
+        for (src, line, expected) in closures {
+            let (title, span, rep) = toggle_expression_body(src, line).unwrap();
+            assert_eq!(title, "Convert to expression body");
+            assert_eq!(apply_span_edit(src, span, &rep), expected);
+        }
+
+        // Unsafe / non-callable cases are declined
+        let declined = [
+            ("final x = () {\n  return 42;\n}();\n", 1),
+            ("final s = () {\n  return 42;\n}.toString();\n", 1),
+            ("int f(bool c) {\n  if (c) {\n    return 1;\n  }\n  return 0;\n}\n", 2),
+            ("int f(List<int> xs) {\n  for (final x in xs) {\n    return x;\n  }\n  return 0;\n}\n", 2),
+            ("Stream<int> s() async* {\n  return;\n}\n", 1),
+        ];
+        for (src, line) in declined {
+            assert!(
+                toggle_expression_body(src, line).is_none(),
+                "expected None for:\n{src}"
+            );
+        }
+
+        // arrow_to_block preserves outer delimiters for anonymous functions and declines switch arms
+        let arrow_cb = "List<int> twice(List<int> xs) {\n  return xs.map((n) => n * 2).toList();\n}\n";
+        let (title, span, rep) = toggle_expression_body(arrow_cb, 1).unwrap();
+        assert_eq!(title, "Convert to block body");
+        assert_eq!(
+            apply_span_edit(arrow_cb, span, &rep),
+            "List<int> twice(List<int> xs) {\n  return xs.map((n) {\n    return n * 2;\n  }).toList();\n}\n"
+        );
+
+        let arrow_var = "final fn = (int x) => x * 2;\n";
+        let (title, span, rep) = toggle_expression_body(arrow_var, 0).unwrap();
+        assert_eq!(title, "Convert to block body");
+        assert_eq!(
+            apply_span_edit(arrow_var, span, &rep),
+            "final fn = (int x) {\n  return x * 2;\n};\n"
+        );
+
+        let switch_expr = "\
+final res = switch (pair) {
+  (int a, int b) => a + b,
+  _ => 0,
+};
+";
+        assert!(toggle_expression_body(switch_expr, 1).is_none());
     }
 }

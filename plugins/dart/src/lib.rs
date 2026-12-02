@@ -674,4 +674,85 @@ void main() {
         assert_eq!(plugin.code_lenses(&lf_v2).len(), 3);
         assert_eq!(plugin.doc_cache.stats(), (5, 2));
     }
+
+    #[test]
+    fn code_actions_preserves_anonymous_functions_and_handles_declarations() {
+        let host = MockHost::install().with_capabilities(&["editor.read", "editor.write"]);
+        let mut plugin = DartPlugin::default();
+
+        let mut apply_convert_action = |src: &str, line: u32, expected_title: &str| -> String {
+            let path = "/proj/lib/sample.dart";
+            host.open_editor(path, "dart", src, &[(line, 4, line, 4)]);
+            let doc = Document {
+                path: path.into(),
+                language: "dart".into(),
+                version: 1,
+                text: src.into(),
+            };
+            let actions = plugin.code_actions(
+                &doc,
+                Range::new(Position::new(line, 4), Position::new(line, 4)),
+            );
+            let action = actions
+                .iter()
+                .find(|a| a.title == expected_title)
+                .unwrap_or_else(|| panic!("missing action '{expected_title}' on line {line}"));
+            let (_, edits) = action
+                .edits
+                .iter()
+                .find(|(p, _)| p == path)
+                .expect("expected edit for document path");
+            host.invocation()
+                .editor()
+                .unwrap()
+                .apply_edits(doc.version, edits)
+                .unwrap();
+            host.editor_text()
+        };
+
+        // Callback-in-argument regression (PR #435)
+        let callback_src = "\
+List<int> twice(List<int> xs) {
+  return xs.map((n) {
+    return n * 2;
+  }).toList();
+}
+";
+        assert_eq!(
+            apply_convert_action(callback_src, 2, "Convert to expression body"),
+            "\
+List<int> twice(List<int> xs) {
+  return xs.map((n) => n * 2).toList();
+}
+"
+        );
+
+        // Named function declaration control
+        let named_fn_src = "\
+int add(int a, int b) {
+  return a + b;
+}
+";
+        assert_eq!(
+            apply_convert_action(named_fn_src, 1, "Convert to expression body"),
+            "int add(int a, int b) => a + b;\n"
+        );
+
+        // Getter declaration control
+        let getter_src = "\
+class Foo {
+  int get value {
+    return 42;
+  }
+}
+";
+        assert_eq!(
+            apply_convert_action(getter_src, 2, "Convert to expression body"),
+            "\
+class Foo {
+  int get value => 42;
+}
+"
+        );
+    }
 }
