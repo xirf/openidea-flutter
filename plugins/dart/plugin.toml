@@ -235,21 +235,33 @@ title = "Pub Packages"
 icon = "icons/dart.svg"
 location = "bottom"
 
+# YAML-only / pubspec.yaml providers (keep xirf.dart off the Dart completion/hover/diagnostics hot path).
 [[contributes.providers]]
 kinds = [
     "completion",
+    "hover",
+    "diagnostics",
+    "code-actions",
+    "definition",
+    "semantic-tokens",
+    "document-links",
+    "code-lenses",
+]
+languages = ["yaml"]
+
+# Dart providers (omits completion, hover, and diagnostics which only answer for pubspec.yaml).
+[[contributes.providers]]
+kinds = [
     "code-actions",
     "definition",
     "line-markers",
     "semantic-tokens",
-    "hover",
-    "diagnostics",
     "document-links",
     "code-lenses",
     "folding",
     "gutter-actions",
 ]
-languages = ["dart", "yaml"]
+languages = ["dart"]
 
 [[contributes.runConfigurations]]
 files = ["pubspec.yaml"]

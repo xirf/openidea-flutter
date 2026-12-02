@@ -272,6 +272,17 @@ title = "Flutter"
 icon = "icons/flutter.svg"
 location = "right"
 
+# YAML / pubspec.yaml providers (document-links is pubspec-only; keeps xirf.flutter off Dart document-links).
+[[contributes.providers]]
+kinds = [
+    "completion",
+    "definition",
+    "document-links",
+    "code-lenses",
+]
+languages = ["yaml"]
+
+# Dart providers (omits document-links which only answers for pubspec.yaml).
 [[contributes.providers]]
 kinds = [
     "completion",
@@ -282,12 +293,11 @@ kinds = [
     "inlay-hints",
     "hover",
     "diagnostics",
-    "document-links",
     "code-lenses",
     "colors",
     "gutter-actions",
 ]
-languages = ["dart", "yaml"]
+languages = ["dart"]
 
 [[contributes.runConfigurations]]
 files = ["pubspec.yaml"]

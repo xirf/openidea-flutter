@@ -454,6 +454,45 @@ class CounterCard extends StatelessWidget {
         assert!(manifest.contains("id = \"xirf.flutter\""));
         assert!(manifest.contains("id = \"xirf.dart\""));
 
+        let blocks: Vec<String> = manifest
+            .split("[[contributes.providers]]")
+            .skip(1)
+            .map(|chunk| {
+                chunk
+                    .lines()
+                    .take_while(|l| {
+                        let t = l.trim();
+                        !t.starts_with('[')
+                    })
+                    .filter(|l| !l.trim_start().starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        assert!(!blocks.is_empty());
+        let dart_blocks: Vec<&String> = blocks.iter().filter(|b| b.contains("\"dart\"")).collect();
+        let yaml_blocks: Vec<&String> = blocks.iter().filter(|b| b.contains("\"yaml\"")).collect();
+        assert!(!dart_blocks.is_empty());
+        assert!(!yaml_blocks.is_empty());
+        for b in &dart_blocks {
+            assert!(!b.contains("\"document-links\""));
+        }
+        assert!(yaml_blocks.iter().any(|b| b.contains("\"document-links\"")));
+        for b in &yaml_blocks {
+            for kind in [
+                "\"code-actions\"",
+                "\"line-markers\"",
+                "\"semantic-tokens\"",
+                "\"inlay-hints\"",
+                "\"hover\"",
+                "\"diagnostics\"",
+                "\"colors\"",
+                "\"gutter-actions\"",
+            ] {
+                assert!(!b.contains(kind), "yaml block should not register {kind}");
+            }
+        }
+
         for raw in [
             include_str!("../settings/sdk.schema.json"),
             include_str!("../settings/editor.schema.json"),
