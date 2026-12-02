@@ -404,7 +404,17 @@ class CounterCard extends StatelessWidget {
             text: SAMPLE_WIDGET.into(),
         };
         let actions = plugin.code_actions(&doc, Range::new(Position::new(9, 14), Position::new(9, 14)));
-        assert!(actions.iter().any(|a| a.title == "Wrap with Padding"));
+        let pad_action = actions
+            .iter()
+            .find(|a| a.title == "Wrap with Padding")
+            .expect("Wrap with Padding")
+            .clone();
+        assert!(pad_action.edits.is_empty());
+        assert!(pad_action.data.as_deref().is_some_and(|d| d.starts_with("wrap:padding:")));
+        let pad_resolved = plugin.resolve_code_action(&doc, pad_action).unwrap();
+        assert_eq!(pad_resolved.edits.len(), 1);
+        assert!(pad_resolved.edits[0].1[0].text.starts_with("Padding(\n"));
+        assert!(pad_resolved.edits[0].1[0].text.contains("const Icon("));
         assert!(actions.iter().any(|a| a.title.starts_with("Extract Flutter Widget")));
         assert!(actions.iter().any(|a| a.title == "Convert to StatefulWidget"));
 
@@ -641,8 +651,19 @@ class Demo extends StatelessWidget {
         };
         let row_actions = plugin.code_actions(&doc, Range::new(Position::new(5, 13), Position::new(5, 13)));
         assert!(row_actions.iter().any(|a| a.title == "Convert to Column"));
-        assert!(row_actions.iter().any(|a| a.title == "Wrap with BlocBuilder"));
-        assert!(row_actions.iter().any(|a| a.title == "Wrap with SingleChildScrollView"));
+        let bloc_wrap = row_actions
+            .iter()
+            .find(|a| a.title == "Wrap with BlocBuilder")
+            .expect("Wrap with BlocBuilder")
+            .clone();
+        assert!(bloc_wrap.edits.is_empty());
+        let scroll_wrap = row_actions
+            .iter()
+            .find(|a| a.title == "Wrap with SingleChildScrollView")
+            .expect("Wrap with SingleChildScrollView");
+        assert!(scroll_wrap.edits.is_empty());
+        let bloc_resolved = plugin.resolve_code_action(&doc, bloc_wrap).unwrap();
+        assert!(bloc_resolved.edits[0].1[0].text.starts_with("BlocBuilder<SubjectBloc, SubjectState>(\n"));
 
         let wrap_custom = row_actions
             .iter()
@@ -655,8 +676,16 @@ class Demo extends StatelessWidget {
 
         let first_child_actions =
             plugin.code_actions(&doc, Range::new(Position::new(7, 10), Position::new(7, 10)));
-        assert!(first_child_actions.iter().any(|a| a.title == "Move widget down"));
+        let move_down = first_child_actions
+            .iter()
+            .find(|a| a.title == "Move widget down")
+            .expect("Move widget down")
+            .clone();
+        assert!(move_down.edits.is_empty());
         assert!(!first_child_actions.iter().any(|a| a.title == "Move widget up"));
+        let move_resolved = plugin.resolve_code_action(&doc, move_down).unwrap();
+        let moved_text = &move_resolved.edits[0].1[0].text;
+        assert!(moved_text.find("Text('B')").unwrap() < moved_text.find("Text('A')").unwrap());
 
         // Asset completion & Go-to-Definition for custom declared asset dir
         let asset_items = plugin.completion(
