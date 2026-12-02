@@ -7,7 +7,12 @@ mod highlighting;
 mod mcp;
 mod views;
 
+use dart_core::DocCache;
 use dart_core::cli::OutdatedPackage;
+use dart_core::dart_syntax::{
+    DartFold, DartToken, DirectiveLink, RunnableEntry, dart_overlay_semantic_tokens,
+    find_directives, find_fold_ranges, find_runnables, pubspec_semantic_tokens,
+};
 use dart_core::pubspec::Pubspec;
 use dart_core::test_json::TestJsonParser;
 use openidea_plugin::{
@@ -16,12 +21,23 @@ use openidea_plugin::{
 use std::collections::HashMap;
 
 #[derive(Default)]
+pub struct DartDocScan {
+    pub runnables: Option<Vec<RunnableEntry>>,
+    pub directives: Option<Vec<DirectiveLink>>,
+    pub folds: Option<Vec<DartFold>>,
+    pub pubspec: Option<Pubspec>,
+    pub dart_tokens: Option<(bool, Vec<DartToken>)>,
+    pub pubspec_tokens: Option<Vec<DartToken>>,
+}
+
+#[derive(Default)]
 pub struct DartPlugin {
     pub outdated: HashMap<String, OutdatedPackage>,
     pub test_parser: TestJsonParser,
     pub last_test_config: Option<String>,
     pub test_prefix: Vec<String>,
     pub pubspec_cache: HashMap<String, Option<Pubspec>>,
+    pub doc_cache: DocCache<DartDocScan>,
 }
 
 impl DartPlugin {
@@ -41,6 +57,54 @@ impl DartPlugin {
             .map(|yaml| Pubspec::parse(&yaml));
         self.pubspec_cache.insert(root, parsed.clone());
         parsed
+    }
+
+    pub fn cached_runnables(&mut self, path: &str, version: u64, text: &str) -> &[RunnableEntry] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.runnables.get_or_insert_with(|| find_runnables(text))
+    }
+
+    pub fn cached_directives(&mut self, path: &str, version: u64, text: &str) -> &[DirectiveLink] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.directives.get_or_insert_with(|| find_directives(text))
+    }
+
+    pub fn cached_folds(&mut self, path: &str, version: u64, text: &str) -> &[DartFold] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.folds.get_or_insert_with(|| find_fold_ranges(text))
+    }
+
+    pub fn cached_doc_pubspec(&mut self, path: &str, version: u64, text: &str) -> &Pubspec {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry.pubspec.get_or_insert_with(|| Pubspec::parse(text))
+    }
+
+    pub fn cached_dart_tokens(
+        &mut self,
+        path: &str,
+        version: u64,
+        text: &str,
+        highlight_calls: bool,
+    ) -> &[DartToken] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        let needs_compute = match &entry.dart_tokens {
+            Some((cached_calls, _)) => *cached_calls != highlight_calls,
+            None => true,
+        };
+        if needs_compute {
+            entry.dart_tokens = Some((
+                highlight_calls,
+                dart_overlay_semantic_tokens(text, highlight_calls),
+            ));
+        }
+        &entry.dart_tokens.as_ref().expect("populated").1
+    }
+
+    pub fn cached_pubspec_tokens(&mut self, path: &str, version: u64, text: &str) -> &[DartToken] {
+        let entry = self.doc_cache.get_or_insert(path, version, text);
+        entry
+            .pubspec_tokens
+            .get_or_insert_with(|| pubspec_semantic_tokens(text))
     }
 }
 
@@ -548,5 +612,66 @@ int add(int a, int b) {
 
         plugin.handle_events(&[Event::FileSaved("/proj/pubspec.yaml".into())], &host.invocation());
         assert_eq!(plugin.code_lenses(&test_doc).len(), 1);
+    }
+
+    #[test]
+    fn caches_document_scans_per_path_and_version() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/proj"));
+        host.add_file("pubspec.yaml", "name: pure_dart\n");
+        host.add_file("test/helper.dart", "int add(int a, int b) => a + b;\n");
+
+        let src = "\
+import 'helper.dart';
+
+void main() {
+  test('a', () {});
+}
+";
+        let mut plugin = DartPlugin::default();
+        let doc = Document {
+            path: "/proj/test/cache_test.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: src.into(),
+        };
+        let lf_doc = LfDoc {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+        let tok_doc = openidea_plugin::semantic_tokens::Document {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: doc.version,
+            text: doc.text.clone(),
+        };
+
+        assert_eq!(plugin.line_markers(&doc).len(), 2);
+        assert_eq!(plugin.code_lenses(&lf_doc).len(), 2);
+        assert_eq!(plugin.gutter_actions(&lf_doc).len(), 2);
+        assert_eq!(plugin.document_links(&lf_doc).len(), 1);
+        assert!(plugin.folding(&lf_doc).is_empty());
+        assert!(!plugin.semantic_tokens(&tok_doc).is_empty());
+        assert_eq!(plugin.doc_cache.stats(), (5, 1));
+
+        // Bumping version triggers a miss and reflects updated content
+        let v2_text = "\
+import 'util.dart';
+
+void main() {
+  test('a', () {});
+  test('b', () {});
+}
+";
+        let lf_v2 = LfDoc {
+            path: doc.path.clone(),
+            language: doc.language.clone(),
+            version: 2,
+            text: v2_text.into(),
+        };
+        assert_eq!(plugin.code_lenses(&lf_v2).len(), 3);
+        assert_eq!(plugin.doc_cache.stats(), (5, 2));
     }
 }

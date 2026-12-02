@@ -1,4 +1,4 @@
-use dart_core::dart_syntax::{SemanticKind, SemanticMod, flutter_overlay_semantic_tokens};
+use dart_core::dart_syntax::{SemanticKind, SemanticMod};
 use openidea_plugin::host;
 use openidea_plugin::semantic_tokens::{Document, SemanticToken, SemanticTokens, TokenKind, TokenModifier};
 use openidea_plugin::{Position, Range};
@@ -28,13 +28,12 @@ impl SemanticTokens for crate::FlutterPlugin {
         if !setting_bool("semanticHighlighting", true) {
             return Vec::new();
         }
-        let raw = if doc.language == "dart" || doc.path.ends_with(".dart") {
-            flutter_overlay_semantic_tokens(&doc.text)
-        } else {
+        if !(doc.language == "dart" || doc.path.ends_with(".dart")) {
             return Vec::new();
-        };
+        }
+        let raw = self.cached_flutter_tokens(&doc.path, doc.version, &doc.text);
 
-        raw.into_iter()
+        raw.iter()
             .map(|tok| {
                 let mut st = SemanticToken::new(
                     Range::new(
@@ -43,8 +42,8 @@ impl SemanticTokens for crate::FlutterPlugin {
                     ),
                     map_kind(tok.kind),
                 );
-                for m in tok.modifiers {
-                    st = st.modifier(map_modifier(m));
+                for m in &tok.modifiers {
+                    st = st.modifier(map_modifier(*m));
                 }
                 st
             })

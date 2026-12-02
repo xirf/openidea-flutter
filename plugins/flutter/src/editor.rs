@@ -1,16 +1,14 @@
 use crate::highlighting::{setting_bool, setting_u32};
-use dart_core::{LineIndex, TextPos};
-use dart_core::dart_syntax::{RunnableKind, find_runnables};
+use dart_core::TextPos;
+use dart_core::dart_syntax::RunnableKind;
 use dart_core::flutter_catalog::{
-    CUPERTINO_COLORS, FLUTTER_ICONS, MATERIAL_COLORS, find_flutter_colors, find_flutter_icons,
-    format_color_presentations,
+    CUPERTINO_COLORS, FLUTTER_ICONS, MATERIAL_COLORS, format_color_presentations,
 };
 use dart_core::flutter_widgets::{
     ExtractError, MoveDirection, WrapKind, can_extract_flutter_widget,
-    can_move_widget_in_children, closing_labels, convert_stateful_to_stateless,
-    convert_stateless_to_stateful, extract_flutter_widget, move_widget_in_children,
-    remove_widget_wrapper, swap_row_column, widget_at_cursor, wrap_with_custom_widget,
-    wrap_with_widget,
+    can_move_widget_in_children, convert_stateful_to_stateless, convert_stateless_to_stateful,
+    extract_flutter_widget, move_widget_in_children, remove_widget_wrapper, swap_row_column,
+    wrap_with_custom_widget, wrap_with_widget,
 };
 use dart_core::pubspec::Pubspec;
 use openidea_plugin::diagnostics::DiagnosticsProvider;
@@ -52,7 +50,7 @@ impl InlayHints for crate::FlutterPlugin {
             return Vec::new();
         }
         let min_lines = setting_u32("closingLabelsMinLines", 2);
-        closing_labels(&doc.text, min_lines)
+        self.cached_closing_labels(&doc.path, doc.version, &doc.text, min_lines)
             .into_iter()
             .filter(|l| l.pos.line >= range.start.line && l.pos.line <= range.end.line)
             .map(|l| {
@@ -70,8 +68,8 @@ impl LanguageFeatures for crate::FlutterPlugin {
         if !setting_bool("colorPreviews", true) || !is_dart(&doc.path, &doc.language) {
             return Vec::new();
         }
-        find_flutter_colors(&doc.text)
-            .into_iter()
+        self.cached_colors(&doc.path, doc.version, &doc.text)
+            .iter()
             .map(|c| {
                 let (r, g, b, a) = c.rgba_f32();
                 ColorInfo {
@@ -97,18 +95,19 @@ impl LanguageFeatures for crate::FlutterPlugin {
             .cached_pubspec(&doc.path)
             .is_some_and(|spec| spec.is_flutter_project());
         let mut actions = Vec::new();
-        for r in find_runnables(&doc.text) {
+        for r in self.cached_runnables(&doc.path, doc.version, &doc.text) {
             if r.kind == RunnableKind::TestWidget
                 || (is_flutter && matches!(r.kind, RunnableKind::Test | RunnableKind::Group))
             {
                 let arg = r
                     .test_name
+                    .as_deref()
                     .map(|n| format!("name:{n}"))
                     .unwrap_or_else(|| doc.path.clone());
                 actions.push(GutterAction {
                     line: r.line,
                     icon: Some("run".into()),
-                    tooltip: r.label,
+                    tooltip: r.label.clone(),
                     command: "run-widget-test".into(),
                     argument: Some(arg),
                 });
@@ -119,7 +118,7 @@ impl LanguageFeatures for crate::FlutterPlugin {
 
     fn code_lenses(&mut self, doc: &LfDoc) -> Vec<CodeLens> {
         if is_pubspec(&doc.path) {
-            let spec = Pubspec::parse(&doc.text);
+            let spec = self.cached_doc_pubspec(&doc.path, doc.version, &doc.text);
             if !spec.is_flutter_project() {
                 return Vec::new();
             }
@@ -150,8 +149,9 @@ impl LanguageFeatures for crate::FlutterPlugin {
             let is_flutter = self
                 .cached_pubspec(&doc.path)
                 .is_some_and(|spec| spec.is_flutter_project());
-            return find_runnables(&doc.text)
-                .into_iter()
+            return self
+                .cached_runnables(&doc.path, doc.version, &doc.text)
+                .iter()
                 .filter_map(|r| {
                     let title = match r.kind {
                         RunnableKind::TestWidget => "Run widget test",
@@ -165,6 +165,7 @@ impl LanguageFeatures for crate::FlutterPlugin {
                         command: "run-widget-test".into(),
                         argument: Some(
                             r.test_name
+                                .as_deref()
                                 .map(|n| format!("name:{n}"))
                                 .unwrap_or_else(|| doc.path.clone()),
                         ),
@@ -186,9 +187,9 @@ impl LanguageFeatures for crate::FlutterPlugin {
             return Vec::new();
         };
         let root = root_owned.trim_end_matches('/');
-        let spec = Pubspec::parse(&doc.text);
+        let spec = self.cached_doc_pubspec(&doc.path, doc.version, &doc.text);
         spec.assets
-            .into_iter()
+            .iter()
             .filter_map(|a| {
                 let rel = a.value.trim_start_matches('/');
                 if project.exists(rel).unwrap_or(false) {
@@ -210,7 +211,7 @@ impl HoverProvider for crate::FlutterPlugin {
             return None;
         }
         if setting_bool("colorPreviews", true) {
-            for c in find_flutter_colors(&doc.text) {
+            for c in self.cached_colors(&doc.path, doc.version, &doc.text) {
                 if pos_in_span(at, c.span) {
                     let (r, g, b, a) = c.rgba_f32();
                     let md = format!(
@@ -227,7 +228,7 @@ impl HoverProvider for crate::FlutterPlugin {
             }
         }
         if setting_bool("iconPreviews", true) {
-            for icon in find_flutter_icons(&doc.text) {
+            for icon in self.cached_icons(&doc.path, doc.version, &doc.text) {
                 if pos_in_span(at, icon.span) {
                     let md = match icon.entry {
                         Some(e) => format!(
@@ -366,13 +367,17 @@ impl Providers for crate::FlutterPlugin {
             }
         }
         if let Some((_, prefix)) = ident_prefix_before_cursor(before) {
+            let symbols = self.cached_flutter_gen_symbols(&doc.path);
+            if symbols.is_empty() {
+                return Vec::new();
+            }
             let prefix_lower = prefix.to_ascii_lowercase();
-            let imports = collect_import_statements(&doc.text);
-            let insert_pos = import_insert_position(&imports);
+            let imports = self.cached_imports(&doc.path, doc.version, &doc.text);
+            let insert_pos = import_insert_position(imports);
             let mut items = Vec::new();
-            for sym in self.cached_flutter_gen_symbols(&doc.path) {
+            for sym in symbols {
                 if sym.name.to_ascii_lowercase().starts_with(&prefix_lower)
-                    && !already_imports_flutter_gen(&imports, &sym.import_uri, &sym.file_name)
+                    && !already_imports_flutter_gen(imports, &sym.import_uri, &sym.file_name)
                 {
                     let mut item = CompletionItem::new(&sym.name, CompletionKind::Class);
                     item.detail = Some(format!("flutter_gen · {}", sym.import_uri));
@@ -399,7 +404,7 @@ impl Providers for crate::FlutterPlugin {
         let mut actions = Vec::new();
         let pos = TextPos::new(selection.start.line, selection.start.character);
 
-        if let Some(span) = widget_at_cursor(&doc.text, pos) {
+        if let Some(span) = self.cached_widget_at_cursor(&doc.path, doc.version, &doc.text, pos) {
             if can_extract_flutter_widget(&doc.text, &span).is_ok() {
                 // Deferred Extract Widget (uses host::input in resolve_code_action)
                 actions.push(CodeAction {
@@ -546,7 +551,8 @@ impl Providers for crate::FlutterPlugin {
         if let Some(coords) = data.strip_prefix("extract:")
             && let Some((line_s, col_s)) = coords.split_once(':')
             && let (Ok(line), Ok(col)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
-            && let Some(span) = widget_at_cursor(&doc.text, TextPos::new(line, col))
+            && let Some(span) =
+                self.cached_widget_at_cursor(&doc.path, doc.version, &doc.text, TextPos::new(line, col))
         {
             let name = host::input("New StatelessWidget name", Some("ExtractedWidget"))?
                 .ok_or(Error::Cancelled)?;
@@ -577,7 +583,8 @@ impl Providers for crate::FlutterPlugin {
         } else if let Some(coords) = data.strip_prefix("wrap-custom:")
             && let Some((line_s, col_s)) = coords.split_once(':')
             && let (Ok(line), Ok(col)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
-            && let Some(span) = widget_at_cursor(&doc.text, TextPos::new(line, col))
+            && let Some(span) =
+                self.cached_widget_at_cursor(&doc.path, doc.version, &doc.text, TextPos::new(line, col))
         {
             let name = host::input("Wrapper widget name", Some("Widget"))?
                 .ok_or(Error::Cancelled)?;
@@ -597,7 +604,8 @@ impl Providers for crate::FlutterPlugin {
             && let Some(kind) = WrapKind::from_id(kind_id)
             && let Some((line_s, col_s)) = coords.split_once(':')
             && let (Ok(line), Ok(col)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
-            && let Some(span) = widget_at_cursor(&doc.text, TextPos::new(line, col))
+            && let Some(span) =
+                self.cached_widget_at_cursor(&doc.path, doc.version, &doc.text, TextPos::new(line, col))
         {
             let wrapped = wrap_with_widget(&doc.text, &span, kind);
             action.edits = vec![(
@@ -616,7 +624,8 @@ impl Providers for crate::FlutterPlugin {
             }
             && let Some((line_s, col_s)) = coords.split_once(':')
             && let (Ok(line), Ok(col)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
-            && let Some(span) = widget_at_cursor(&doc.text, TextPos::new(line, col))
+            && let Some(span) =
+                self.cached_widget_at_cursor(&doc.path, doc.version, &doc.text, TextPos::new(line, col))
             && let Some((move_span, move_text)) = move_widget_in_children(&doc.text, &span, dir)
         {
             action.edits = vec![(
@@ -639,8 +648,8 @@ impl Providers for crate::FlutterPlugin {
         };
         let root = root_owned.trim_end_matches('/');
         if is_pubspec(&doc.path) {
-            let spec = Pubspec::parse(&doc.text);
-            for asset in spec.assets {
+            let spec = self.cached_doc_pubspec(&doc.path, doc.version, &doc.text);
+            for asset in &spec.assets {
                 if pos_in_span(at, asset.span) {
                     let rel = asset.value.trim_start_matches('/');
                     if project.exists(rel).unwrap_or(false) {
@@ -681,7 +690,7 @@ impl Providers for crate::FlutterPlugin {
             return Vec::new();
         }
         let mut markers = Vec::new();
-        for icon in find_flutter_icons(&doc.text) {
+        for icon in self.cached_icons(&doc.path, doc.version, &doc.text) {
             let tooltip = match icon.entry {
                 Some(e) => format!("{} icon {} (U+{:04X})", e.family, icon.full_name, e.codepoint),
                 None => format!("Flutter icon {}", icon.full_name),
@@ -704,7 +713,10 @@ impl DiagnosticsProvider for crate::FlutterPlugin {
             && let Some(spec) = self.cached_pubspec(&doc.path)
             && spec.is_flutter_project()
             && spec.uses_material_design.is_some_and(|(enabled, _)| !enabled)
-            && let Some(first_icon) = find_flutter_icons(&doc.text).into_iter().find(|i| i.full_name.starts_with("Icons."))
+            && let Some(first_icon) = self
+                .cached_icons(&doc.path, doc.version, &doc.text)
+                .iter()
+                .find(|i| i.full_name.starts_with("Icons."))
         {
             let mut diag = Diagnostic::new(
                 to_range(first_icon.span),
@@ -878,16 +890,19 @@ fn in_line_comment(before: &str) -> bool {
     false
 }
 
-fn collect_import_statements(text: &str) -> Vec<(u32, String)> {
-    let idx = LineIndex::new(text);
+pub(crate) fn collect_import_statements(text: &str) -> Vec<(u32, String)> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut line = 0u32;
     let mut imports = Vec::new();
 
     while i < len {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                line += 1;
+            }
             i += 1;
             continue;
         }
@@ -900,7 +915,13 @@ fn collect_import_statements(text: &str) -> Vec<(u32, String)> {
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
                 i += 1;
+            }
+            if i + 1 >= len && i < len && bytes[i] == b'\n' {
+                line += 1;
             }
             i = (i + 2).min(len);
             continue;
@@ -926,7 +947,12 @@ fn collect_import_statements(text: &str) -> Vec<(u32, String)> {
             match quote {
                 Some(q) => {
                     if c == b'\\' {
-                        i += 2;
+                        if let Some(&next) = bytes.get(i + 1)
+                            && next == b'\n'
+                        {
+                            line += 1;
+                        }
+                        i = (i + 2).min(len);
                         continue;
                     }
                     if c == q {
@@ -938,13 +964,15 @@ fn collect_import_statements(text: &str) -> Vec<(u32, String)> {
                         quote = Some(c);
                     } else if c == b';' {
                         if is_import {
-                            let end_line = idx.pos_at(text, i).line;
-                            imports.push((end_line, text[start..=i].to_owned()));
+                            imports.push((line, text[start..=i].to_owned()));
                         }
                         i += 1;
                         break;
                     }
                 }
+            }
+            if c == b'\n' {
+                line += 1;
             }
             i += 1;
         }

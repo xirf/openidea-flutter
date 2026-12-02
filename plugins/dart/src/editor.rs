@@ -1,9 +1,8 @@
 use crate::highlighting::setting_bool;
 use dart_core::dart_syntax::{
-    DartFoldKind, RunnableKind, find_directives, find_fold_ranges, find_runnables,
-    sort_dart_imports, toggle_expression_body,
+    DartFoldKind, RunnableKind, sort_dart_imports, toggle_expression_body,
 };
-use dart_core::pubspec::{DiagnosticLevel, Pubspec, sort_dependencies_edit, validate_pubspec};
+use dart_core::pubspec::{DiagnosticLevel, sort_dependencies_edit, validate_pubspec};
 use openidea_plugin::diagnostics::DiagnosticsProvider;
 use openidea_plugin::file_actions::{FileAction, FileActions, FileOperation};
 use openidea_plugin::hover::{Hover, HoverProvider};
@@ -140,8 +139,8 @@ impl Providers for crate::DartPlugin {
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
         if is_pubspec(&doc.path) {
-            let spec = Pubspec::parse(&doc.text);
-            for dep in spec.dependencies {
+            let spec = self.cached_doc_pubspec(&doc.path, doc.version, &doc.text);
+            for dep in &spec.dependencies {
                 if let (Some(path), Some(span)) = (&dep.path, dep.path_span)
                     && span.start.line == at.line
                     && at.character >= span.start.character
@@ -154,7 +153,7 @@ impl Providers for crate::DartPlugin {
                     }];
                 }
             }
-            for member in spec.workspace {
+            for member in &spec.workspace {
                 if member.span.start.line == at.line
                     && at.character >= member.span.start.character
                     && at.character <= member.span.end.character
@@ -170,7 +169,7 @@ impl Providers for crate::DartPlugin {
                 }
             }
         } else if is_dart(doc) {
-            for link in find_directives(&doc.text) {
+            for link in self.cached_directives(&doc.path, doc.version, &doc.text) {
                 if link.span.start.line == at.line
                     && at.character >= link.span.start.character
                     && at.character <= link.span.end.character
@@ -194,8 +193,8 @@ impl Providers for crate::DartPlugin {
         let is_flutter = self
             .cached_pubspec(&doc.path)
             .is_some_and(|spec| spec.is_flutter_project());
-        find_runnables(&doc.text)
-            .into_iter()
+        self.cached_runnables(&doc.path, doc.version, &doc.text)
+            .iter()
             .filter(|r| {
                 r.kind != RunnableKind::TestWidget
                     && (!is_flutter || r.kind == RunnableKind::Main)
@@ -203,7 +202,7 @@ impl Providers for crate::DartPlugin {
             .map(|r| LineMarker {
                 line: r.line,
                 icon: Some("run".into()),
-                tooltip: r.label,
+                tooltip: r.label.clone(),
                 target: None,
             })
             .collect()
@@ -215,11 +214,12 @@ impl HoverProvider for crate::DartPlugin {
         if !is_pubspec(&doc.path) {
             return None;
         }
-        let spec = Pubspec::parse(&doc.text);
-        let dep = spec
+        let dep = self
+            .cached_doc_pubspec(&doc.path, doc.version, &doc.text)
             .dependencies
-            .into_iter()
-            .find(|d| d.line == at.line && at.character >= d.key_span.start.character && at.character <= d.key_span.end.character)?;
+            .iter()
+            .find(|d| d.line == at.line && at.character >= d.key_span.start.character && at.character <= d.key_span.end.character)?
+            .clone();
         let mut md = format!("**{}** (`{}`)", dep.name, dep.section.as_str());
         if let Some(c) = &dep.constraint {
             md.push_str(&format!("\n\nConstraint: `{c}`"));
@@ -244,10 +244,10 @@ impl DiagnosticsProvider for crate::DartPlugin {
         if !is_pubspec(&doc.path) || !setting_bool("pubspecDiagnostics", true) {
             return Vec::new();
         }
-        let spec = Pubspec::parse(&doc.text);
         let project = host::project_of(&doc.path);
         let dir = doc.path.rsplit_once(['/', '\\']).map(|(d, _)| d.to_owned());
-        validate_pubspec(&spec, |rel| {
+        let spec = self.cached_doc_pubspec(&doc.path, doc.version, &doc.text);
+        validate_pubspec(spec, |rel| {
             if let (Some(proj), Some(base)) = (&project, &dir) {
                 let root_owned = proj.root().unwrap_or_default();
                 let root = root_owned.trim_end_matches('/');
@@ -357,8 +357,8 @@ impl LanguageFeatures for crate::DartPlugin {
         let is_flutter = self
             .cached_pubspec(&doc.path)
             .is_some_and(|spec| spec.is_flutter_project());
-        find_runnables(&doc.text)
-            .into_iter()
+        self.cached_runnables(&doc.path, doc.version, &doc.text)
+            .iter()
             .filter_map(|r| {
                 if r.kind == RunnableKind::TestWidget
                     || (is_flutter && r.kind != RunnableKind::Main)
@@ -376,6 +376,7 @@ impl LanguageFeatures for crate::DartPlugin {
                     RunnableKind::Test | RunnableKind::TestWidget | RunnableKind::Group => {
                         let arg = r
                             .test_name
+                            .as_deref()
                             .map(|n| format!("name:{n}"))
                             .unwrap_or_else(|| doc.path.clone());
                         CodeLens {
@@ -399,8 +400,8 @@ impl LanguageFeatures for crate::DartPlugin {
         let is_flutter = self
             .cached_pubspec(&doc.path)
             .is_some_and(|spec| spec.is_flutter_project());
-        find_runnables(&doc.text)
-            .into_iter()
+        self.cached_runnables(&doc.path, doc.version, &doc.text)
+            .iter()
             .filter(|r| {
                 r.kind != RunnableKind::TestWidget
                     && (!is_flutter || r.kind == RunnableKind::Main)
@@ -412,6 +413,7 @@ impl LanguageFeatures for crate::DartPlugin {
                         "dart-test".into(),
                         Some(
                             r.test_name
+                                .as_deref()
                                 .map(|n| format!("name:{n}"))
                                 .unwrap_or_else(|| doc.path.clone()),
                         ),
@@ -420,7 +422,7 @@ impl LanguageFeatures for crate::DartPlugin {
                 GutterAction {
                     line: r.line,
                     icon: Some("run".into()),
-                    tooltip: r.label,
+                    tooltip: r.label.clone(),
                     command,
                     argument,
                 }
@@ -430,13 +432,13 @@ impl LanguageFeatures for crate::DartPlugin {
 
     fn document_links(&mut self, doc: &LfDoc) -> Vec<DocumentLink> {
         if is_pubspec(&doc.path) {
-            let spec = Pubspec::parse(&doc.text);
+            let spec = self.cached_doc_pubspec(&doc.path, doc.version, &doc.text);
             let mut links: Vec<DocumentLink> = spec
                 .dependencies
-                .into_iter()
+                .iter()
                 .filter_map(|d| {
                     let span = d.path_span?;
-                    let path = d.path?;
+                    let path = d.path.as_deref()?;
                     let (abs, _) = resolve_relative_project_path(&doc.path, &format!("{path}/pubspec.yaml"))?;
                     Some(DocumentLink {
                         range: to_range(span),
@@ -444,7 +446,7 @@ impl LanguageFeatures for crate::DartPlugin {
                     })
                 })
                 .collect();
-            for member in spec.workspace {
+            for member in &spec.workspace {
                 if let Some((abs, _)) = resolve_relative_project_path(
                     &doc.path,
                     &format!("{}/pubspec.yaml", member.path.trim_end_matches('/')),
@@ -458,8 +460,9 @@ impl LanguageFeatures for crate::DartPlugin {
             return links;
         }
         if doc.language == "dart" || doc.path.ends_with(".dart") {
-            return find_directives(&doc.text)
-                .into_iter()
+            return self
+                .cached_directives(&doc.path, doc.version, &doc.text)
+                .iter()
                 .filter_map(|d| {
                     if d.uri.contains(':') {
                         return None;
@@ -479,8 +482,8 @@ impl LanguageFeatures for crate::DartPlugin {
         if !(doc.language == "dart" || doc.path.ends_with(".dart")) {
             return Vec::new();
         }
-        find_fold_ranges(&doc.text)
-            .into_iter()
+        self.cached_folds(&doc.path, doc.version, &doc.text)
+            .iter()
             .map(|f| FoldRange {
                 start_line: f.start_line,
                 end_line: f.end_line,

@@ -154,11 +154,22 @@ pub enum MoveDirection {
 /// for calls spanning at least `min_lines` lines when the closing line has no trailing comment.
 pub fn closing_labels(text: &str, min_lines: u32) -> Vec<ClosingLabel> {
     let idx = LineIndex::new(text);
+    let calls = scan_widget_calls_with_index(text, &idx);
+    closing_labels_from(text, &idx, &calls, min_lines)
+}
+
+/// Computes closing labels from a pre-scanned `LineIndex` and `WidgetSpan` slice.
+pub fn closing_labels_from(
+    text: &str,
+    idx: &LineIndex,
+    calls: &[WidgetSpan],
+    min_lines: u32,
+) -> Vec<ClosingLabel> {
     let min_lines = min_lines.max(2);
     let mut labels = Vec::new();
     let lines: Vec<&str> = text.split('\n').collect();
 
-    for call in scan_widget_calls(text) {
+    for call in calls {
         let start_pos = idx.pos_at(text, call.start_byte);
         let close_pos = idx.pos_at(text, call.close_paren_byte);
         if close_pos.line.saturating_sub(start_pos.line) + 1 < min_lines {
@@ -197,11 +208,24 @@ pub fn closing_labels(text: &str, min_lines: u32) -> Vec<ClosingLabel> {
 /// Finds the innermost widget constructor expression containing `pos`.
 pub fn widget_at_cursor(text: &str, pos: TextPos) -> Option<WidgetSpan> {
     let idx = LineIndex::new(text);
+    let calls = scan_widget_calls_with_index(text, &idx);
+    widget_at_cursor_in(text, &idx, &calls, pos)
+}
+
+/// Finds the innermost widget constructor expression containing `pos` using a pre-scanned
+/// `LineIndex` and `WidgetSpan` slice.
+pub fn widget_at_cursor_in(
+    text: &str,
+    idx: &LineIndex,
+    calls: &[WidgetSpan],
+    pos: TextPos,
+) -> Option<WidgetSpan> {
     let offset = idx.offset_at(text, pos);
-    scan_widget_calls(text)
-        .into_iter()
+    calls
+        .iter()
         .filter(|w| w.start_byte <= offset && offset <= w.close_paren_byte + 1)
         .min_by_key(|w| w.close_paren_byte - w.start_byte)
+        .cloned()
 }
 
 /// Wraps `span` with the requested Flutter widget, preserving indentation.
@@ -650,8 +674,11 @@ pub fn convert_stateful_to_stateless(text: &str, line: u32) -> Option<(TextSpan,
     Some((idx.span(text, widget_start, state_end), replacement))
 }
 
-fn scan_widget_calls(text: &str) -> Vec<WidgetSpan> {
-    let idx = LineIndex::new(text);
+pub fn scan_widget_calls(text: &str) -> Vec<WidgetSpan> {
+    scan_widget_calls_with_index(text, &LineIndex::new(text))
+}
+
+pub fn scan_widget_calls_with_index(text: &str, idx: &LineIndex) -> Vec<WidgetSpan> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
