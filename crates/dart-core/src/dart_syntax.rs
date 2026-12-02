@@ -1056,6 +1056,471 @@ fn quoted_literal_in_line(line: &str) -> Option<(&str, usize, usize)> {
     None
 }
 
+/// Organizes top-of-file contiguous Dart `import` directives into sorted
+/// `dart:`, `package:`, and relative groups, deduplicating identical statements.
+/// Returns `None` if imports are already organized or if comments are interleaved.
+pub fn sort_dart_imports(text: &str) -> Option<(TextSpan, String)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = skip_ws_and_comments_bytes(bytes, 0);
+
+    // Allow an optional `library ...;` directive before imports.
+    if bytes[i..].starts_with(b"library")
+        && bytes.get(i + 7).is_some_and(|b| b.is_ascii_whitespace() || *b == b';')
+        && let Some(semi) = find_directive_end(bytes, i)
+    {
+        i = skip_ws_and_comments_bytes(bytes, semi + 1);
+    }
+
+    if !is_import_keyword_at(bytes, i) {
+        return None;
+    }
+
+    let block_start = i;
+    let mut block_end = i;
+    let mut groups: [Vec<(String, String)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+    loop {
+        if !is_import_keyword_at(bytes, i) {
+            // If another `import` follows a comment, bail instead of deleting comments.
+            let after_comments = skip_ws_and_comments_bytes(bytes, i);
+            if after_comments > i && is_import_keyword_at(bytes, after_comments) {
+                return None;
+            }
+            break;
+        }
+        let stmt_start = i;
+        let semi = find_directive_end(bytes, stmt_start)?;
+        if contains_comment(bytes, stmt_start, semi + 1) {
+            return None;
+        }
+        let stmt_text = text[stmt_start..=semi].trim().to_owned();
+        let uri = extract_first_quoted(&stmt_text)?;
+        let group_idx = if uri.starts_with("dart:") {
+            0
+        } else if uri.starts_with("package:") {
+            1
+        } else {
+            2
+        };
+        groups[group_idx].push((uri, stmt_text));
+        block_end = semi + 1;
+
+        i = block_end;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+
+    if block_end <= block_start {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    for group in &mut groups {
+        if group.is_empty() {
+            continue;
+        }
+        group.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        group.dedup_by(|a, b| a.1 == b.1);
+        let joined: Vec<&str> = group.iter().map(|(_, s)| s.as_str()).collect();
+        sections.push(joined.join("\n"));
+    }
+
+    let formatted = sections.join("\n\n");
+    if formatted == text[block_start..block_end] {
+        return None;
+    }
+
+    Some((LineIndex::new(text).span(text, block_start, block_end), formatted))
+}
+
+/// Converts a single-statement `{ return expr; }` body on `line` to `=> expr;`,
+/// or an expression body `=> expr;` on `line` to a `{ return expr; }` block.
+pub fn toggle_expression_body(text: &str, line: u32) -> Option<(&'static str, TextSpan, String)> {
+    let idx = LineIndex::new(text);
+    if let Some(res) = block_to_arrow(text, &idx, line) {
+        return Some(res);
+    }
+    arrow_to_block(text, &idx, line)
+}
+
+fn block_to_arrow(
+    text: &str,
+    idx: &LineIndex,
+    line: u32,
+) -> Option<(&'static str, TextSpan, String)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            i = scan_string(bytes, i, b, raw);
+            continue;
+        }
+        if b == b'{' {
+            stack.push(i);
+        } else if b == b'}'
+            && let Some(open) = stack.pop()
+        {
+            let start_line = idx.pos_at(text, open).line;
+            let end_line = idx.pos_at(text, i).line;
+            if start_line <= line && line <= end_line {
+                candidates.push((open, i));
+            }
+        }
+        i += 1;
+    }
+
+    for (open, close) in candidates {
+        if !is_callable_body_prefix(text, open) {
+            continue;
+        }
+        if contains_comment(bytes, open + 1, close) {
+            continue;
+        }
+        let inner = text[open + 1..close].trim();
+        let Some(after_ret) = inner.strip_prefix("return") else {
+            continue;
+        };
+        if !after_ret.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(without_semi) = after_ret.trim().strip_suffix(';') else {
+            continue;
+        };
+        let expr = without_semi.trim();
+        if expr.is_empty() || has_top_level_semicolon(after_ret.trim()) {
+            continue;
+        }
+        return Some((
+            "Convert to expression body",
+            idx.span(text, open, close + 1),
+            format!("=> {expr};"),
+        ));
+    }
+    None
+}
+
+fn arrow_to_block(
+    text: &str,
+    idx: &LineIndex,
+    line: u32,
+) -> Option<(&'static str, TextSpan, String)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i + 1 < len {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            i = scan_string(bytes, i, b, raw);
+            continue;
+        }
+        if b == b'=' && bytes[i + 1] == b'>' {
+            if is_callable_body_prefix(text, i)
+                && let Some(semi) = find_arrow_body_semicolon(bytes, i + 2)
+                && !contains_comment(bytes, i, semi + 1)
+            {
+                let start_line = idx.pos_at(text, i).line;
+                let end_line = idx.pos_at(text, semi).line;
+                if start_line <= line && line <= end_line {
+                    let expr = text[i + 2..semi].trim();
+                    if !expr.is_empty() {
+                        let line_start = text[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                        let indent: String = text[line_start..i]
+                            .chars()
+                            .take_while(|c| *c == ' ' || *c == '\t')
+                            .collect();
+                        let replacement = format!("{{\n{indent}  return {expr};\n{indent}}}");
+                        return Some((
+                            "Convert to block body",
+                            idx.span(text, i, semi + 1),
+                            replacement,
+                        ));
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_callable_body_prefix(text: &str, body_start: usize) -> bool {
+    let mut prefix = text[..body_start].trim_end();
+    if prefix.ends_with("async*") || prefix.ends_with("sync*") {
+        return false;
+    }
+    if let Some(rest) = prefix.strip_suffix("async")
+        && rest.chars().last().is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    {
+        prefix = rest.trim_end();
+    }
+    if prefix.ends_with(')') {
+        // Reject control-flow conditions like `if (...)`, `while (...)`, `for (...)`, `switch (...)`, `catch (...)`
+        if let Some(open_paren) = matching_paren_backwards(prefix.as_bytes(), prefix.len() - 1) {
+            let before_paren = prefix[..open_paren].trim_end();
+            let kw = before_paren
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            if matches!(kw, "if" | "while" | "for" | "switch" | "catch" | "when") {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+    // Check getter: `... get foo`
+    let mut parts = prefix.split_whitespace().rev();
+    let Some(ident) = parts.next() else {
+        return false;
+    };
+    let Some(kw) = parts.next() else {
+        return false;
+    };
+    kw == "get"
+        && ident
+            .bytes()
+            .next()
+            .is_some_and(is_ident_start)
+        && ident.bytes().all(is_ident_continue)
+}
+
+fn matching_paren_backwards(bytes: &[u8], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = close;
+    loop {
+        if bytes[i] == b')' {
+            depth += 1;
+        } else if bytes[i] == b'(' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
+fn find_arrow_body_semicolon(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut dk = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            i = scan_string(bytes, i, b, raw);
+            continue;
+        }
+        match b {
+            b'(' => dp += 1,
+            b')' => {
+                if dp == 0 {
+                    return None;
+                }
+                dp -= 1;
+            }
+            b'{' => db += 1,
+            b'}' => {
+                if db == 0 {
+                    return None;
+                }
+                db -= 1;
+            }
+            b'[' => dk += 1,
+            b']' => {
+                if dk == 0 {
+                    return None;
+                }
+                dk -= 1;
+            }
+            b',' if dp == 0 && db == 0 && dk == 0 => return None,
+            b';' if dp == 0 && db == 0 && dk == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_top_level_semicolon(trimmed_stmt: &str) -> bool {
+    let bytes = trimmed_stmt.as_bytes();
+    let mut i = 0usize;
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut dk = 0usize;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            i = scan_string(bytes, i, b, raw);
+            continue;
+        }
+        match b {
+            b'(' => dp += 1,
+            b')' => dp = dp.saturating_sub(1),
+            b'{' => db += 1,
+            b'}' => db = db.saturating_sub(1),
+            b'[' => dk += 1,
+            b']' => dk = dk.saturating_sub(1),
+            b';' if dp == 0 && db == 0 && dk == 0 => {
+                count += 1;
+                if count > 1 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_import_keyword_at(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i..i + 6) == Some(b"import")
+        && bytes
+            .get(i + 6)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'\'' || *b == b'"')
+}
+
+fn skip_ws_and_comments_bytes(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn find_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            i = scan_string(bytes, i, b, raw);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        if b == b';' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_comment(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut i = start;
+    while i < end {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let raw = i > 0 && bytes[i - 1] == b'r';
+            i = scan_string(bytes, i, b, raw).min(end);
+            continue;
+        }
+        if b == b'/' && (bytes.get(i + 1) == Some(&b'/') || bytes.get(i + 1) == Some(&b'*')) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extract_first_quoted(stmt: &str) -> Option<String> {
+    let bytes = stmt.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\'' || b == b'"' {
+            let end = scan_string(bytes, idx, b, idx > 0 && bytes[idx - 1] == b'r');
+            if end > idx + 1 && bytes[end - 1] == b {
+                return Some(stmt[idx + 1..end - 1].to_owned());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,5 +1651,90 @@ AppSourceAGIChat appSourceAGIChatFromMap(Map<String, dynamic> json) {
         assert!(words.contains(&("favorite", SemanticKind::EnumMember)));
         assert!(words.contains(&("blue", SemanticKind::EnumMember)));
         assert!(!words.iter().any(|(w, _)| *w == "build"));
+    }
+
+    #[test]
+    fn sorts_and_dedups_dart_imports_safely() {
+        let src = "\
+library my_lib;
+
+import 'zeta.dart';
+import 'package:z/z.dart';
+import 'dart:math';
+import 'package:a/a.dart'
+    show Foo, Bar;
+import 'dart:async';
+import 'dart:async';
+
+void main() {}
+";
+        let (span, replacement) = sort_dart_imports(src).expect("should sort imports");
+        assert_eq!(span.start.line, 2);
+        assert_eq!(
+            replacement,
+            "\
+import 'dart:async';
+import 'dart:math';
+
+import 'package:a/a.dart'
+    show Foo, Bar;
+import 'package:z/z.dart';
+
+import 'zeta.dart';"
+        );
+
+        let already_sorted = "\
+import 'dart:async';
+
+import 'package:a/a.dart';
+
+import 'local.dart';
+";
+        assert!(sort_dart_imports(already_sorted).is_none());
+
+        let with_comment = "\
+import 'b.dart';
+// keep this comment
+import 'a.dart';
+";
+        assert!(sort_dart_imports(with_comment).is_none());
+    }
+
+    #[test]
+    fn toggles_expression_and_block_bodies() {
+        let block_src = "\
+int add(int a, int b) {
+  return a + b;
+}
+
+Future<String> load() async {
+  return 'ok';
+}
+
+Iterable<int> gen() sync* {
+  return;
+}
+";
+        let (title, _, rep) = toggle_expression_body(block_src, 1).unwrap();
+        assert_eq!(title, "Convert to expression body");
+        assert_eq!(rep, "=> a + b;");
+
+        let (_, _, async_rep) = toggle_expression_body(block_src, 4).unwrap();
+        assert_eq!(async_rep, "=> 'ok';");
+
+        assert!(toggle_expression_body(block_src, 8).is_none());
+
+        let arrow_src = "\
+class Foo {
+  int get value => 42;
+  int square(int x) => x * x;
+}
+";
+        let (title, _, rep) = toggle_expression_body(arrow_src, 1).unwrap();
+        assert_eq!(title, "Convert to block body");
+        assert_eq!(rep, "{\n    return 42;\n  }");
+
+        let (_, _, sq_rep) = toggle_expression_body(arrow_src, 2).unwrap();
+        assert_eq!(sq_rep, "{\n    return x * x;\n  }");
     }
 }

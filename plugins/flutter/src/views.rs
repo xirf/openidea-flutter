@@ -94,6 +94,11 @@ impl Views for crate::FlutterPlugin {
         );
         if self.emulators.is_empty() {
             items.push(
+                TreeItem::new("cmd:refresh-emulators", "Scan emulators")
+                    .parent("sec:emulators")
+                    .icon("refresh"),
+            );
+            items.push(
                 TreeItem::new("cmd:launch-emulator", "Choose & launch emulator...")
                     .parent("sec:emulators")
                     .icon("run"),
@@ -167,8 +172,9 @@ impl Views for crate::FlutterPlugin {
         match event {
             ViewEvent::Button(id) => match id.as_str() {
                 "refresh" => {
+                    self.invalidate_project_caches();
                     if let Ok(project) = crate::commands::active_project(ctx) {
-                        crate::commands::refresh_devices_and_emulators(self, &project);
+                        crate::commands::refresh_devices(self, &project);
                     }
                     host::refresh_view(FLUTTER_TOOLS_VIEW);
                 }
@@ -196,7 +202,13 @@ impl Views for crate::FlutterPlugin {
                     match cmd {
                         "refresh-devices" => {
                             if let Ok(project) = crate::commands::active_project(ctx) {
-                                crate::commands::refresh_devices_and_emulators(self, &project);
+                                crate::commands::refresh_devices(self, &project);
+                            }
+                            host::refresh_view(FLUTTER_TOOLS_VIEW);
+                        }
+                        "refresh-emulators" => {
+                            if let Ok(project) = crate::commands::active_project(ctx) {
+                                crate::commands::refresh_emulators(self, &project);
                             }
                             host::refresh_view(FLUTTER_TOOLS_VIEW);
                         }

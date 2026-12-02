@@ -2,6 +2,7 @@ use crate::highlighting::setting_bool;
 use dart_core::cli::{
     AnalyzeSeverity, OutdatedPackage, parse_analyze_machine, parse_pub_outdated_json, resolve_program,
 };
+use dart_core::dart_syntax::sort_dart_imports;
 use dart_core::pubspec::{Pubspec, sort_dependencies_edit};
 use openidea_plugin::host;
 use openidea_plugin::{
@@ -315,12 +316,20 @@ pub fn run_dart_file(ctx: &Invocation) -> Result<Option<String>, Error> {
 }
 
 pub fn run_dart_test(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    let mut args = vec!["test".to_owned(), "--reporter=json".to_owned()];
+    let (_, mut args) = active_project(ctx)
+        .map(|p| resolve_dart_tool(&p))
+        .unwrap_or_else(|_| (String::new(), Vec::new()));
+    args.extend(["test".to_owned(), "--reporter=json".to_owned()]);
     args.extend(split_extra_args("additionalTestArgs"));
     if let Some(arg) = arg.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(name) = arg.strip_prefix("name:") {
             args.push("--plain-name".into());
             args.push(name.to_owned());
+            if let Some(ed) = ctx.editor()
+                && ed.path().ends_with("_test.dart")
+            {
+                args.push(ed.path());
+            }
         } else {
             args.push(arg.to_owned());
         }
@@ -389,13 +398,86 @@ pub fn create_test_file(ctx: &Invocation) -> Result<Option<String>, Error> {
     } else {
         format!("test/{}_test.dart", rel.trim_end_matches(".dart"))
     };
-    if !project.exists(&test_rel).unwrap_or(false) {
+    open_or_create_test_file(&project, root, rel, &test_rel)?;
+    Ok(None)
+}
+
+pub fn organize_imports(ctx: &Invocation) -> Result<Option<String>, Error> {
+    let editor = ctx
+        .editor()
+        .ok_or_else(|| Error::Failed("Focus a Dart file to organize imports.".into()))?;
+    let doc = editor.document()?;
+    let Some((span, replacement)) = sort_dart_imports(&doc.text) else {
+        return Ok(Some("Imports are already organized.".into()));
+    };
+    editor.apply_edits(
+        doc.version,
+        &[TextEdit {
+            range: Range::new(
+                Position::new(span.start.line, span.start.character),
+                Position::new(span.end.line, span.end.character),
+            ),
+            text: replacement,
+        }],
+    )?;
+    Ok(None)
+}
+
+pub fn toggle_test_file(ctx: &Invocation) -> Result<Option<String>, Error> {
+    let project = active_project(ctx)?;
+    let editor = ctx
+        .editor()
+        .ok_or_else(|| Error::Failed("Focus a Dart file first.".into()))?;
+    let path = editor.path();
+    let root_owned = project.root()?;
+    let root = root_owned.trim_end_matches('/');
+    let rel = path.strip_prefix(root).unwrap_or(&path).trim_start_matches('/');
+
+    if let Some(after_test) = rel.strip_prefix("test/") {
+        let inner = after_test
+            .strip_suffix("_widget_test.dart")
+            .or_else(|| after_test.strip_suffix("_test.dart"));
+        if let Some(inner) = inner {
+            let lib_rel = format!("lib/{inner}.dart");
+            if project.exists(&lib_rel).unwrap_or(false) {
+                host::open_editor(&format!("{root}/{lib_rel}"), None)?;
+                return Ok(None);
+            }
+            return Ok(Some(format!("Source file {lib_rel} not found.")));
+        }
+    }
+
+    if let Some(inner) = rel.strip_prefix("lib/").and_then(|s| s.strip_suffix(".dart")) {
+        for candidate in [
+            format!("test/{inner}_test.dart"),
+            format!("test/{inner}_widget_test.dart"),
+        ] {
+            if project.exists(&candidate).unwrap_or(false) {
+                host::open_editor(&format!("{root}/{candidate}"), None)?;
+                return Ok(None);
+            }
+        }
+        let test_rel = format!("test/{inner}_test.dart");
+        open_or_create_test_file(&project, root, rel, &test_rel)?;
+        return Ok(None);
+    }
+
+    create_test_file(ctx)
+}
+
+fn open_or_create_test_file(
+    project: &Project,
+    root: &str,
+    source_rel: &str,
+    test_rel: &str,
+) -> Result<(), Error> {
+    if !project.exists(test_rel).unwrap_or(false) {
         let pkg = project
             .read_file("pubspec.yaml")
             .ok()
             .and_then(|y| Pubspec::parse(&y).name.map(|(n, _)| n))
             .unwrap_or_else(|| "app".into());
-        let import_line = if let Some(inner) = rel.strip_prefix("lib/") {
+        let import_line = if let Some(inner) = source_rel.strip_prefix("lib/") {
             format!("import 'package:{pkg}/{inner}';\n")
         } else {
             String::new()
@@ -403,11 +485,11 @@ pub fn create_test_file(ctx: &Invocation) -> Result<Option<String>, Error> {
         let stub = format!(
             "import 'package:test/test.dart';\n{import_line}\nvoid main() {{\n  test('works', () {{\n    // TODO: implement test\n  }});\n}}\n"
         );
-        project.write_file(&test_rel, &stub)?;
+        project.write_file(test_rel, &stub)?;
     }
     let abs = format!("{root}/{test_rel}");
     host::open_editor(&abs, None)?;
-    Ok(None)
+    Ok(())
 }
 
 fn append_output(channel: &str, out: &ProcessOutput) {

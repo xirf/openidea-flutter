@@ -9,6 +9,7 @@ use openidea_plugin::{
 
 impl LaunchConfigurations for crate::DartPlugin {
     fn launch_configurations(&mut self, project_root: &str) -> Vec<PluginLaunchConfiguration> {
+        self.invalidate_project_caches();
         let Some(project) = host::project_of(project_root) else {
             return Vec::new();
         };
@@ -19,6 +20,7 @@ impl LaunchConfigurations for crate::DartPlugin {
         let has_fvm = project.exists(".fvm").unwrap_or(false);
         let (dart_prog, mut dart_prefix) =
             resolve_program("dart", sdk_override.as_deref(), use_fvm, has_fvm);
+        self.test_prefix = dart_prefix.clone();
 
         let mut configs = Vec::new();
 
@@ -125,7 +127,9 @@ impl TestResults for crate::DartPlugin {
         if config != "dart-test" {
             return None;
         }
-        build_test_filter_args(&["test", "--reporter=json"], tests)
+        let mut base: Vec<&str> = self.test_prefix.iter().map(String::as_str).collect();
+        base.extend(["test", "--reporter=json"]);
+        build_test_filter_args(&base, tests)
     }
 }
 

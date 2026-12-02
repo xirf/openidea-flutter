@@ -8,6 +8,7 @@ mod mcp;
 mod views;
 
 use dart_core::cli::OutdatedPackage;
+use dart_core::pubspec::Pubspec;
 use dart_core::test_json::TestJsonParser;
 use openidea_plugin::{
     ConsoleRule, Context, Error, Event, EventKind, Invocation, Plugin, host, register_plugin,
@@ -19,6 +20,28 @@ pub struct DartPlugin {
     pub outdated: HashMap<String, OutdatedPackage>,
     pub test_parser: TestJsonParser,
     pub last_test_config: Option<String>,
+    pub test_prefix: Vec<String>,
+    pub pubspec_cache: HashMap<String, Option<Pubspec>>,
+}
+
+impl DartPlugin {
+    pub fn invalidate_project_caches(&mut self) {
+        self.pubspec_cache.clear();
+    }
+
+    pub fn cached_pubspec(&mut self, path: &str) -> Option<Pubspec> {
+        let project = host::project_of(path)?;
+        let root = project.root().ok()?;
+        if let Some(cached) = self.pubspec_cache.get(&root) {
+            return cached.clone();
+        }
+        let parsed = project
+            .read_file("pubspec.yaml")
+            .ok()
+            .map(|yaml| Pubspec::parse(&yaml));
+        self.pubspec_cache.insert(root, parsed.clone());
+        parsed
+    }
 }
 
 impl Plugin for DartPlugin {
@@ -50,12 +73,28 @@ impl Plugin for DartPlugin {
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
-            "pub-get" => commands::run_pub_command(self, ctx, "get"),
-            "pub-upgrade" => commands::run_pub_command(self, ctx, "upgrade"),
+            "pub-get" => {
+                let res = commands::run_pub_command(self, ctx, "get");
+                self.invalidate_project_caches();
+                res
+            }
+            "pub-upgrade" => {
+                let res = commands::run_pub_command(self, ctx, "upgrade");
+                self.invalidate_project_caches();
+                res
+            }
             "pub-outdated" => commands::run_pub_outdated(self, ctx),
             "pub-deps" => commands::run_pub_command(self, ctx, "deps"),
-            "pub-add" => commands::run_pub_add(ctx),
-            "pub-remove" => commands::run_pub_remove(ctx),
+            "pub-add" => {
+                let res = commands::run_pub_add(ctx);
+                self.invalidate_project_caches();
+                res
+            }
+            "pub-remove" => {
+                let res = commands::run_pub_remove(ctx);
+                self.invalidate_project_caches();
+                res
+            }
             "dart-analyze" => commands::run_dart_analyze(ctx),
             "dart-format" => commands::run_dart_format(ctx),
             "dart-fix" => commands::run_dart_fix(ctx),
@@ -65,6 +104,8 @@ impl Plugin for DartPlugin {
             "open-pubspec" => commands::open_pubspec(ctx),
             "sort-pubspec" => commands::sort_pubspec(ctx),
             "create-test-file" => commands::create_test_file(ctx),
+            "organize-imports" => commands::organize_imports(ctx),
+            "toggle-test-file" => commands::toggle_test_file(ctx),
             _ => Err(Error::NotFound(format!("unknown Dart command {id}"))),
         }
     }
@@ -73,6 +114,7 @@ impl Plugin for DartPlugin {
         for ev in events {
             if let Event::FileSaved(path) = ev {
                 if path.ends_with("pubspec.yaml") {
+                    self.invalidate_project_caches();
                     host::refresh_view(views::PUB_PACKAGES_VIEW);
                 } else if path.ends_with(".dart")
                     && highlighting::setting_bool("formatOnSave", false)
@@ -347,5 +389,130 @@ AppSourceAGIChat appSourceAGIChatFromMap(Map<String, dynamic> json) {
         });
         assert!(plugin.run_command("dart-format", &host.invocation(), None).is_err());
         assert_eq!(host.editor_text(), "void main( {\n");
+    }
+
+    #[test]
+    fn avoids_flutter_test_duplication_supports_fvm_workspaces_imports_and_navigation() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "editor.read",
+            "editor.write",
+            "process:dart",
+            "process:fvm",
+        ]);
+        host.set_project_root(Some("/proj"));
+        host.add_dir(".fvm");
+        host.add_file(
+            "pubspec.yaml",
+            "\
+name: flutter_mono
+environment:
+  sdk: ^3.6.0
+workspace:
+  - packages/core
+dependencies:
+  flutter:
+    sdk: flutter
+",
+        );
+        host.add_file("packages/core/pubspec.yaml", "name: core\nresolution: workspace\n");
+        host.add_file("lib/foo.dart", "class Foo {}\n");
+
+        let mut plugin = DartPlugin::default();
+
+        // FVM prefix preserved in select_tests
+        let configs = plugin.launch_configurations("/proj");
+        assert!(configs.iter().any(|c| c.config.id == "dart-test" && c.config.program == "fvm"));
+        assert_eq!(
+            plugin.select_tests("dart-test", &[vec!["test/foo_test.dart".into(), "works".into()]]).unwrap(),
+            vec!["dart", "test", "--reporter=json", "--plain-name", "works"]
+        );
+
+        // No duplicate test lenses or gutter icons in a Flutter project
+        let test_doc = LfDoc {
+            path: "/proj/test/foo_test.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: "void main() {\n  test('a', () {});\n  testWidgets('b', (t) async {});\n}\n".into(),
+        };
+        assert_eq!(plugin.code_lenses(&test_doc).len(), 1);
+        assert_eq!(plugin.code_lenses(&test_doc)[0].command, "run-target");
+        assert_eq!(plugin.gutter_actions(&test_doc).len(), 1);
+
+        // Pub Workspace tree section & pubspec links
+        let view = plugin.render(views::PUB_PACKAGES_VIEW, None, &host.invocation()).unwrap();
+        assert!(format!("{view:?}").contains("Workspace Packages"));
+        let links = plugin.document_links(&LfDoc {
+            path: "/proj/pubspec.yaml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "name: flutter_mono\nworkspace:\n  - packages/core\n".into(),
+        });
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, "/proj/packages/core/pubspec.yaml");
+
+        // Organize imports command & code actions (organize imports + arrow toggle)
+        let dirty = "\
+import 'b.dart';
+import 'dart:math';
+
+int add(int a, int b) {
+  return a + b;
+}
+";
+        host.open_editor("/proj/lib/foo.dart", "dart", dirty, &[(4, 4, 4, 4)]);
+        plugin.run_command("organize-imports", &host.invocation(), None).unwrap();
+        assert!(host.editor_text().starts_with("import 'dart:math';\n\nimport 'b.dart';"));
+
+        let dart_doc = Document {
+            path: "/proj/lib/foo.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: dirty.into(),
+        };
+        let top_actions = plugin.code_actions(&dart_doc, Range::new(Position::new(0, 0), Position::new(0, 0)));
+        assert!(top_actions.iter().any(|a| a.title == "Organize Dart imports"));
+        let body_actions = plugin.code_actions(&dart_doc, Range::new(Position::new(4, 2), Position::new(4, 2)));
+        assert!(body_actions.iter().any(|a| a.title == "Convert to expression body"));
+
+        // Bidirectional test/source navigation
+        host.open_editor("/proj/lib/foo.dart", "dart", "class Foo {}\n", &[(0, 0, 0, 0)]);
+        plugin.run_command("toggle-test-file", &host.invocation(), None).unwrap();
+        assert_eq!(
+            openidea_plugin::host::open_editors().unwrap()[0].path,
+            "/proj/test/foo_test.dart"
+        );
+        host.open_editor("/proj/test/foo_test.dart", "dart", "void main() {}\n", &[(0, 0, 0, 0)]);
+        plugin.run_command("toggle-test-file", &host.invocation(), None).unwrap();
+        assert_eq!(
+            openidea_plugin::host::open_editors().unwrap()[0].path,
+            "/proj/lib/foo.dart"
+        );
+    }
+
+    #[test]
+    fn caches_pubspec_metadata_until_file_saved() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/proj"));
+        host.add_file("pubspec.yaml", "name: pure_dart\n");
+
+        let mut plugin = DartPlugin::default();
+        let test_doc = LfDoc {
+            path: "/proj/test/a_test.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: "void main() {\n  test('a', () {});\n}\n".into(),
+        };
+        assert_eq!(plugin.code_lenses(&test_doc).len(), 2);
+
+        host.add_file(
+            "pubspec.yaml",
+            "name: pure_dart\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+        assert_eq!(plugin.code_lenses(&test_doc).len(), 2);
+
+        plugin.handle_events(&[Event::FileSaved("/proj/pubspec.yaml".into())], &host.invocation());
+        assert_eq!(plugin.code_lenses(&test_doc).len(), 1);
     }
 }

@@ -31,9 +31,18 @@ pub enum WrapKind {
     Row,
     Expanded,
     Flexible,
+    SingleChildScrollView,
+    SafeArea,
+    Stack,
+    Align,
+    ListView,
+    InkWell,
+    ValueListenableBuilder,
     Builder,
     StreamBuilder,
     FutureBuilder,
+    BlocBuilder,
+    Consumer,
 }
 
 impl WrapKind {
@@ -47,13 +56,22 @@ impl WrapKind {
             Self::Row => "Wrap with Row",
             Self::Expanded => "Wrap with Expanded",
             Self::Flexible => "Wrap with Flexible",
+            Self::SingleChildScrollView => "Wrap with SingleChildScrollView",
+            Self::SafeArea => "Wrap with SafeArea",
+            Self::Stack => "Wrap with Stack",
+            Self::Align => "Wrap with Align",
+            Self::ListView => "Wrap with ListView",
+            Self::InkWell => "Wrap with InkWell",
+            Self::ValueListenableBuilder => "Wrap with ValueListenableBuilder",
             Self::Builder => "Wrap with Builder",
             Self::StreamBuilder => "Wrap with StreamBuilder",
             Self::FutureBuilder => "Wrap with FutureBuilder",
+            Self::BlocBuilder => "Wrap with BlocBuilder",
+            Self::Consumer => "Wrap with Consumer",
         }
     }
 
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 18] = [
         Self::Container,
         Self::Padding,
         Self::Center,
@@ -62,10 +80,23 @@ impl WrapKind {
         Self::Row,
         Self::Expanded,
         Self::Flexible,
+        Self::SingleChildScrollView,
+        Self::SafeArea,
+        Self::Stack,
+        Self::Align,
+        Self::ListView,
+        Self::InkWell,
+        Self::ValueListenableBuilder,
         Self::Builder,
         Self::StreamBuilder,
         Self::FutureBuilder,
     ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveDirection {
+    Up,
+    Down,
 }
 
 /// Scans all multi-line PascalCase constructor calls and returns closing labels (`// Widget`)
@@ -127,7 +158,9 @@ pub fn wrap_with_widget(text: &str, span: &WidgetSpan, kind: WrapKind) -> String
     let expr = &text[span.start_byte..=span.close_paren_byte];
     let indent = line_indent_at(text, span.start_byte);
     let child_indent = format!("{indent}  ");
+    let deep_indent = format!("{child_indent}  ");
     let indented_expr = reindent_block(expr, &indent, &child_indent);
+    let indented_deep = reindent_block(expr, &indent, &deep_indent);
     match kind {
         WrapKind::Container => format!("Container(\n{child_indent}child: {indented_expr},\n{indent})"),
         WrapKind::Padding => format!(
@@ -137,27 +170,265 @@ pub fn wrap_with_widget(text: &str, span: &WidgetSpan, kind: WrapKind) -> String
         WrapKind::SizedBox => format!("SizedBox(\n{child_indent}child: {indented_expr},\n{indent})"),
         WrapKind::Expanded => format!("Expanded(\n{child_indent}child: {indented_expr},\n{indent})"),
         WrapKind::Flexible => format!("Flexible(\n{child_indent}child: {indented_expr},\n{indent})"),
+        WrapKind::SingleChildScrollView => {
+            format!("SingleChildScrollView(\n{child_indent}child: {indented_expr},\n{indent})")
+        }
+        WrapKind::SafeArea => format!("SafeArea(\n{child_indent}child: {indented_expr},\n{indent})"),
+        WrapKind::Align => format!("Align(\n{child_indent}child: {indented_expr},\n{indent})"),
+        WrapKind::InkWell => format!(
+            "InkWell(\n{child_indent}onTap: () {{}},\n{child_indent}child: {indented_expr},\n{indent})"
+        ),
         WrapKind::Column => format!(
-            "Column(\n{child_indent}children: [\n{child_indent}  {},\n{child_indent}],\n{indent})",
-            reindent_block(expr, &indent, &format!("{child_indent}  "))
+            "Column(\n{child_indent}children: [\n{deep_indent}{indented_deep},\n{child_indent}],\n{indent})"
         ),
         WrapKind::Row => format!(
-            "Row(\n{child_indent}children: [\n{child_indent}  {},\n{child_indent}],\n{indent})",
-            reindent_block(expr, &indent, &format!("{child_indent}  "))
+            "Row(\n{child_indent}children: [\n{deep_indent}{indented_deep},\n{child_indent}],\n{indent})"
+        ),
+        WrapKind::Stack => format!(
+            "Stack(\n{child_indent}children: [\n{deep_indent}{indented_deep},\n{child_indent}],\n{indent})"
+        ),
+        WrapKind::ListView => format!(
+            "ListView(\n{child_indent}children: [\n{deep_indent}{indented_deep},\n{child_indent}],\n{indent})"
+        ),
+        WrapKind::ValueListenableBuilder => format!(
+            "ValueListenableBuilder(\n{child_indent}valueListenable: valueListenable,\n{child_indent}builder: (context, value, child) {{\n{deep_indent}return {indented_deep};\n{child_indent}}},\n{indent})"
         ),
         WrapKind::Builder => format!(
-            "Builder(\n{child_indent}builder: (context) {{\n{child_indent}  return {};\n{child_indent}}},\n{indent})",
-            reindent_block(expr, &indent, &format!("{child_indent}  "))
+            "Builder(\n{child_indent}builder: (context) {{\n{deep_indent}return {indented_deep};\n{child_indent}}},\n{indent})"
         ),
         WrapKind::StreamBuilder => format!(
-            "StreamBuilder(\n{child_indent}stream: null,\n{child_indent}builder: (context, snapshot) {{\n{child_indent}  return {};\n{child_indent}}},\n{indent})",
-            reindent_block(expr, &indent, &format!("{child_indent}  "))
+            "StreamBuilder(\n{child_indent}stream: null,\n{child_indent}builder: (context, snapshot) {{\n{deep_indent}return {indented_deep};\n{child_indent}}},\n{indent})"
         ),
         WrapKind::FutureBuilder => format!(
-            "FutureBuilder(\n{child_indent}future: null,\n{child_indent}builder: (context, snapshot) {{\n{child_indent}  return {};\n{child_indent}}},\n{indent})",
-            reindent_block(expr, &indent, &format!("{child_indent}  "))
+            "FutureBuilder(\n{child_indent}future: null,\n{child_indent}builder: (context, snapshot) {{\n{deep_indent}return {indented_deep};\n{child_indent}}},\n{indent})"
+        ),
+        WrapKind::BlocBuilder => format!(
+            "BlocBuilder<SubjectBloc, SubjectState>(\n{child_indent}builder: (context, state) {{\n{deep_indent}return {indented_deep};\n{child_indent}}},\n{indent})"
+        ),
+        WrapKind::Consumer => format!(
+            "Consumer(\n{child_indent}builder: (context, ref, child) {{\n{deep_indent}return {indented_deep};\n{child_indent}}},\n{indent})"
         ),
     }
+}
+
+/// Wraps `span` with a user-specified PascalCase widget (`Widget(child: ...)`).
+pub fn wrap_with_custom_widget(
+    text: &str,
+    span: &WidgetSpan,
+    widget_name: &str,
+) -> Result<String, ExtractError> {
+    let clean_name = validate_pascal_widget_name(widget_name)?;
+    let expr = &text[span.start_byte..=span.close_paren_byte];
+    let indent = line_indent_at(text, span.start_byte);
+    let child_indent = format!("{indent}  ");
+    let indented_expr = reindent_block(expr, &indent, &child_indent);
+    Ok(format!("{clean_name}(\n{child_indent}child: {indented_expr},\n{indent})"))
+}
+
+/// Swaps `Row(...)` <-> `Column(...)`, returning `(action_title, identifier_span, replacement)`.
+pub fn swap_row_column(text: &str, span: &WidgetSpan) -> Option<(&'static str, TextSpan, String)> {
+    let (title, replacement) = match span.name.as_str() {
+        "Row" => ("Convert to Column", "Column"),
+        "Column" => ("Convert to Row", "Row"),
+        _ => return None,
+    };
+    let head = &text[span.start_byte..span.open_paren_byte];
+    let rel_pos = head.rfind(&span.name)?;
+    let abs_start = span.start_byte + rel_pos;
+    let abs_end = abs_start + span.name.len();
+    Some((
+        title,
+        LineIndex::new(text).span(text, abs_start, abs_end),
+        replacement.to_owned(),
+    ))
+}
+
+/// Moves `span` up or down within its innermost enclosing `children: [...]` list.
+pub fn move_widget_in_children(
+    text: &str,
+    span: &WidgetSpan,
+    dir: MoveDirection,
+) -> Option<(TextSpan, String)> {
+    let (open_bracket, close_bracket) = find_enclosing_children_list(text, span)?;
+    let elems = split_list_elements(text, open_bracket + 1, close_bracket);
+    if elems.len() < 2 {
+        return None;
+    }
+    let idx = elems
+        .iter()
+        .position(|&(s, e)| s <= span.start_byte && span.close_paren_byte < e)?;
+    let (first, second) = match dir {
+        MoveDirection::Up => {
+            if idx == 0 {
+                return None;
+            }
+            (elems[idx - 1], elems[idx])
+        }
+        MoveDirection::Down => {
+            if idx + 1 >= elems.len() {
+                return None;
+            }
+            (elems[idx], elems[idx + 1])
+        }
+    };
+    if !text.is_char_boundary(first.0)
+        || !text.is_char_boundary(first.1)
+        || !text.is_char_boundary(second.0)
+        || !text.is_char_boundary(second.1)
+    {
+        return None;
+    }
+    let swapped = format!(
+        "{}{}{}",
+        &text[second.0..second.1],
+        &text[first.1..second.0],
+        &text[first.0..first.1]
+    );
+    Some((LineIndex::new(text).span(text, first.0, second.1), swapped))
+}
+
+fn validate_pascal_widget_name(widget_name: &str) -> Result<&str, ExtractError> {
+    let clean_name = widget_name.trim();
+    if clean_name.is_empty()
+        || !clean_name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase())
+        || !clean_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(ExtractError::InvalidName);
+    }
+    Ok(clean_name)
+}
+
+fn find_enclosing_children_list(text: &str, span: &WidgetSpan) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut pending_children = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment_bytes(bytes, i);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment_bytes(bytes, i);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            i = skip_string(bytes, i, b);
+            pending_children = false;
+            continue;
+        }
+        if b == b'c'
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && bytes[i..].starts_with(b"children")
+            && !bytes.get(i + 8).is_some_and(|&c| is_ident_char(c))
+        {
+            let after_kw = skip_ws_and_comments(bytes, i + 8);
+            if bytes.get(after_kw) == Some(&b':') {
+                let mut after_colon = skip_ws_and_comments(bytes, after_kw + 1);
+                if bytes.get(after_colon) == Some(&b'<') {
+                    // Skip optional `<Widget>` generic list type argument
+                    let mut depth = 1usize;
+                    after_colon += 1;
+                    while after_colon < len && depth > 0 {
+                        match bytes[after_colon] {
+                            b'<' => depth += 1,
+                            b'>' => depth -= 1,
+                            _ => {}
+                        }
+                        after_colon += 1;
+                    }
+                    after_colon = skip_ws_and_comments(bytes, after_colon);
+                }
+                if bytes.get(after_colon) == Some(&b'[') {
+                    pending_children = true;
+                    i = after_colon;
+                    continue;
+                }
+            }
+            i += 8;
+            pending_children = false;
+            continue;
+        }
+        if b == b'[' {
+            stack.push((i, pending_children));
+            pending_children = false;
+        } else if b == b']'
+            && let Some((open, is_children)) = stack.pop()
+            && is_children
+            && open < span.start_byte
+            && span.close_paren_byte < i
+        {
+            return Some((open, i));
+        } else if !b.is_ascii_whitespace() {
+            pending_children = false;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_list_elements(text: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut elem_start = start;
+    let mut i = start;
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut dk = 0usize;
+
+    while i < end {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment_bytes(bytes, i);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment_bytes(bytes, i);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            i = skip_string(bytes, i, b);
+            continue;
+        }
+        match b {
+            b'(' => dp += 1,
+            b')' => dp = dp.saturating_sub(1),
+            b'{' => db += 1,
+            b'}' => db = db.saturating_sub(1),
+            b'[' => dk += 1,
+            b']' => dk = dk.saturating_sub(1),
+            b',' if dp == 0 && db == 0 && dk == 0 => {
+                if let Some(trimmed) = trim_ascii_range(bytes, elem_start, i) {
+                    out.push(trimmed);
+                }
+                elem_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(trimmed) = trim_ascii_range(bytes, elem_start, end) {
+        out.push(trimmed);
+    }
+    out
+}
+
+fn trim_ascii_range(bytes: &[u8], mut s: usize, mut e: usize) -> Option<(usize, usize)> {
+    while s < e && bytes[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && bytes[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    (s < e).then_some((s, e))
 }
 
 /// Unwraps a widget with a `child:` argument, returning the replacement for `span`.
@@ -196,18 +467,7 @@ pub fn extract_flutter_widget(
     span: &WidgetSpan,
     widget_name: &str,
 ) -> Result<(String, String), ExtractError> {
-    let clean_name = widget_name.trim();
-    if clean_name.is_empty()
-        || !clean_name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_uppercase())
-        || !clean_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(ExtractError::InvalidName);
-    }
+    let clean_name = validate_pascal_widget_name(widget_name)?;
 
     let captured = analyze_extraction(text, span)?;
     let expr = &text[span.start_byte..=span.close_paren_byte];
@@ -2953,6 +3213,66 @@ class Home extends StatelessWidget {
                 matches!(can_extract_flutter_widget(src, &s), Err(ExtractError::Unsafe(_))),
                 "expected decline for: {src}"
             );
+        }
+    }
+
+    #[test]
+    fn wraps_new_kinds_custom_widget_swaps_row_column_and_moves_children() {
+        let src = "\
+class ListDemo extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        const Text('First'),
+        Container(
+          child: const Text('Second'),
+        ),
+        const Text('Third'),
+      ],
+    );
+  }
+}
+";
+        let col_span = widget_at_cursor(src, TextPos::new(3, 13)).unwrap();
+        let (swap_title, swap_span, swap_text) = swap_row_column(src, &col_span).unwrap();
+        assert_eq!(swap_title, "Convert to Row");
+        assert_eq!(swap_text, "Row");
+        assert_eq!(swap_span.start.line, 3);
+
+        let first_span = widget_at_cursor(src, TextPos::new(5, 16)).unwrap();
+        assert!(move_widget_in_children(src, &first_span, MoveDirection::Up).is_none());
+        let (down_span, down_text) =
+            move_widget_in_children(src, &first_span, MoveDirection::Down).unwrap();
+        assert_eq!(down_span.start.line, 5);
+        assert!(down_text.starts_with("Container("));
+        assert!(down_text.ends_with("const Text('First')"));
+
+        let second_span = widget_at_cursor(src, TextPos::new(6, 10)).unwrap();
+        let (_, up_text) = move_widget_in_children(src, &second_span, MoveDirection::Up).unwrap();
+        assert!(up_text.starts_with("Container("));
+
+        let custom = wrap_with_custom_widget(src, &first_span, "MyCard").unwrap();
+        assert!(custom.starts_with("MyCard(\n"));
+        assert!(custom.contains("child: const Text('First'),"));
+        assert!(matches!(
+            wrap_with_custom_widget(src, &first_span, "notPascal"),
+            Err(ExtractError::InvalidName)
+        ));
+
+        for kind in [
+            WrapKind::SingleChildScrollView,
+            WrapKind::SafeArea,
+            WrapKind::Stack,
+            WrapKind::Align,
+            WrapKind::ListView,
+            WrapKind::InkWell,
+            WrapKind::ValueListenableBuilder,
+            WrapKind::BlocBuilder,
+            WrapKind::Consumer,
+        ] {
+            let wrapped = wrap_with_widget(src, &first_span, kind);
+            assert!(!wrapped.is_empty(), "empty wrap for {:?}", kind);
         }
     }
 }

@@ -3,8 +3,8 @@
     "closingLabels": {
       "type": "boolean",
       "title": "Show Flutter closing labels",
-      "description": "Show `// Widget` inlay hints after multi-line widget constructors.",
-      "default": true,
+      "description": "Show fallback // Widget inlay hints when Dart LSP closing labels are unavailable. Leave disabled on Dart 3+ to avoid duplicate labels.",
+      "default": false,
       "group": "UI Guides"
     },
     "closingLabelsMinLines": {

@@ -1,14 +1,15 @@
 use crate::highlighting::{setting_bool, setting_u32};
-use dart_core::TextPos;
+use dart_core::{LineIndex, TextPos};
 use dart_core::dart_syntax::{RunnableKind, find_runnables};
 use dart_core::flutter_catalog::{
     CUPERTINO_COLORS, FLUTTER_ICONS, MATERIAL_COLORS, find_flutter_colors, find_flutter_icons,
     format_color_presentations,
 };
 use dart_core::flutter_widgets::{
-    ExtractError, WrapKind, can_extract_flutter_widget, closing_labels,
+    ExtractError, MoveDirection, WrapKind, can_extract_flutter_widget, closing_labels,
     convert_stateful_to_stateless, convert_stateless_to_stateful, extract_flutter_widget,
-    remove_widget_wrapper, widget_at_cursor, wrap_with_widget,
+    move_widget_in_children, remove_widget_wrapper, swap_row_column, widget_at_cursor,
+    wrap_with_custom_widget, wrap_with_widget,
 };
 use dart_core::pubspec::Pubspec;
 use openidea_plugin::diagnostics::DiagnosticsProvider;
@@ -46,7 +47,7 @@ fn pos_in_span(at: Position, span: dart_core::TextSpan) -> bool {
 
 impl InlayHints for crate::FlutterPlugin {
     fn inlay_hints(&mut self, doc: &openidea_plugin::inlay_hints::Document, range: Range) -> Vec<InlayHint> {
-        if !setting_bool("closingLabels", true) || !is_dart(&doc.path, &doc.language) {
+        if !setting_bool("closingLabels", false) || !is_dart(&doc.path, &doc.language) {
             return Vec::new();
         }
         let min_lines = setting_u32("closingLabelsMinLines", 2);
@@ -91,9 +92,14 @@ impl LanguageFeatures for crate::FlutterPlugin {
         if !is_dart(&doc.path, &doc.language) {
             return Vec::new();
         }
+        let is_flutter = self
+            .cached_pubspec(&doc.path)
+            .is_some_and(|spec| spec.is_flutter_project());
         let mut actions = Vec::new();
         for r in find_runnables(&doc.text) {
-            if r.kind == RunnableKind::TestWidget || r.kind == RunnableKind::Group {
+            if r.kind == RunnableKind::TestWidget
+                || (is_flutter && matches!(r.kind, RunnableKind::Test | RunnableKind::Group))
+            {
                 let arg = r
                     .test_name
                     .map(|n| format!("name:{n}"))
@@ -140,18 +146,28 @@ impl LanguageFeatures for crate::FlutterPlugin {
             ];
         }
         if is_dart(&doc.path, &doc.language) {
+            let is_flutter = self
+                .cached_pubspec(&doc.path)
+                .is_some_and(|spec| spec.is_flutter_project());
             return find_runnables(&doc.text)
                 .into_iter()
-                .filter(|r| r.kind == RunnableKind::TestWidget)
-                .map(|r| CodeLens {
-                    range: Range::new(Position::new(r.line, 0), Position::new(r.line, 0)),
-                    title: "Run widget test".into(),
-                    command: "run-widget-test".into(),
-                    argument: Some(
-                        r.test_name
-                            .map(|n| format!("name:{n}"))
-                            .unwrap_or_else(|| doc.path.clone()),
-                    ),
+                .filter_map(|r| {
+                    let title = match r.kind {
+                        RunnableKind::TestWidget => "Run widget test",
+                        RunnableKind::Test if is_flutter => "Run Flutter test",
+                        RunnableKind::Group if is_flutter => "Run test group",
+                        _ => return None,
+                    };
+                    Some(CodeLens {
+                        range: Range::new(Position::new(r.line, 0), Position::new(r.line, 0)),
+                        title: title.into(),
+                        command: "run-widget-test".into(),
+                        argument: Some(
+                            r.test_name
+                                .map(|n| format!("name:{n}"))
+                                .unwrap_or_else(|| doc.path.clone()),
+                        ),
+                    })
                 })
                 .collect();
         }
@@ -310,6 +326,68 @@ impl Providers for crate::FlutterPlugin {
                 })
                 .collect();
         }
+        if let Some((quote_idx, typed_prefix)) = inside_string_prefix(before)
+            && let Some(spec) = self.cached_pubspec(&doc.path)
+            && spec.is_flutter_project()
+            && !spec.assets.is_empty()
+        {
+            let before_quote = &before[..quote_idx];
+            let is_asset_call = [
+                "Image.asset(",
+                "AssetImage(",
+                "ExactAssetImage(",
+                "rootBundle.load",
+                "SvgPicture.asset(",
+                "Lottie.asset(",
+                "RiveAnimation.asset(",
+            ]
+            .iter()
+            .any(|k| before_quote.contains(k));
+            let matches_declared_dir = spec.assets.iter().any(|a| {
+                if a.is_font {
+                    return false;
+                }
+                let decl = a.value.trim_start_matches('/');
+                typed_prefix.starts_with(decl)
+                    || (!typed_prefix.is_empty() && decl.starts_with(typed_prefix))
+            });
+            if is_asset_call || matches_declared_dir {
+                return self
+                    .cached_declared_assets(&doc.path)
+                    .into_iter()
+                    .filter(|asset| asset.starts_with(typed_prefix))
+                    .map(|asset| {
+                        let mut item = CompletionItem::new(&asset, CompletionKind::File);
+                        item.detail = Some("Flutter asset".into());
+                        item
+                    })
+                    .collect();
+            }
+        }
+        if let Some((_, prefix)) = ident_prefix_before_cursor(before) {
+            let prefix_lower = prefix.to_ascii_lowercase();
+            let imports = collect_import_statements(&doc.text);
+            let insert_pos = import_insert_position(&imports);
+            let mut items = Vec::new();
+            for sym in self.cached_flutter_gen_symbols(&doc.path) {
+                if sym.name.to_ascii_lowercase().starts_with(&prefix_lower)
+                    && !already_imports_flutter_gen(&imports, &sym.import_uri, &sym.file_name)
+                {
+                    let mut item = CompletionItem::new(&sym.name, CompletionKind::Class);
+                    item.detail = Some(format!("flutter_gen · {}", sym.import_uri));
+                    item.sort_text = Some(format!("0000_{}", sym.name));
+                    item.documentation = Some(sym.doc);
+                    item.additional_edits = vec![TextEdit {
+                        range: Range::new(insert_pos, insert_pos),
+                        text: format!("import '{}';\n", sym.import_uri),
+                    }];
+                    items.push(item);
+                }
+            }
+            if !items.is_empty() {
+                return items;
+            }
+        }
         Vec::new()
     }
 
@@ -332,6 +410,43 @@ impl Providers for crate::FlutterPlugin {
                 });
             }
 
+            if let Some((swap_title, swap_span, swap_text)) = swap_row_column(&doc.text, &span) {
+                actions.push(CodeAction {
+                    title: swap_title.into(),
+                    kind: Some("refactor".into()),
+                    preferred: true,
+                    edits: vec![(
+                        doc.path.clone(),
+                        vec![TextEdit {
+                            range: to_range(swap_span),
+                            text: swap_text,
+                        }],
+                    )],
+                    data: None,
+                });
+            }
+
+            for (dir, title) in [
+                (MoveDirection::Up, "Move widget up"),
+                (MoveDirection::Down, "Move widget down"),
+            ] {
+                if let Some((move_span, move_text)) = move_widget_in_children(&doc.text, &span, dir) {
+                    actions.push(CodeAction {
+                        title: title.into(),
+                        kind: Some("refactor".into()),
+                        preferred: false,
+                        edits: vec![(
+                            doc.path.clone(),
+                            vec![TextEdit {
+                                range: to_range(move_span),
+                                text: move_text,
+                            }],
+                        )],
+                        data: None,
+                    });
+                }
+            }
+
             if let Some(unwrapped) = remove_widget_wrapper(&doc.text, &span) {
                 actions.push(CodeAction {
                     title: format!("Remove {} widget", span.name),
@@ -348,6 +463,14 @@ impl Providers for crate::FlutterPlugin {
                 });
             }
 
+            actions.push(CodeAction {
+                title: "Wrap with Widget...".into(),
+                kind: Some("refactor".into()),
+                preferred: false,
+                edits: Vec::new(),
+                data: Some(format!("wrap-custom:{}:{}", selection.start.line, selection.start.character)),
+            });
+
             for kind in WrapKind::ALL {
                 actions.push(CodeAction {
                     title: kind.title().into(),
@@ -362,6 +485,42 @@ impl Providers for crate::FlutterPlugin {
                     )],
                     data: None,
                 });
+            }
+
+            if let Some(spec) = self.cached_pubspec(&doc.path) {
+                if spec.dependency("flutter_bloc").is_some() {
+                    actions.push(CodeAction {
+                        title: WrapKind::BlocBuilder.title().into(),
+                        kind: Some("refactor".into()),
+                        preferred: false,
+                        edits: vec![(
+                            doc.path.clone(),
+                            vec![TextEdit {
+                                range: to_range(span.span),
+                                text: wrap_with_widget(&doc.text, &span, WrapKind::BlocBuilder),
+                            }],
+                        )],
+                        data: None,
+                    });
+                }
+                if spec.dependency("flutter_riverpod").is_some()
+                    || spec.dependency("hooks_riverpod").is_some()
+                    || spec.dependency("provider").is_some()
+                {
+                    actions.push(CodeAction {
+                        title: WrapKind::Consumer.title().into(),
+                        kind: Some("refactor".into()),
+                        preferred: false,
+                        edits: vec![(
+                            doc.path.clone(),
+                            vec![TextEdit {
+                                range: to_range(span.span),
+                                text: wrap_with_widget(&doc.text, &span, WrapKind::Consumer),
+                            }],
+                        )],
+                        data: None,
+                    });
+                }
             }
         }
 
@@ -433,6 +592,24 @@ impl Providers for crate::FlutterPlugin {
                     },
                 ],
             )];
+        } else if let Some(coords) = data.strip_prefix("wrap-custom:")
+            && let Some((line_s, col_s)) = coords.split_once(':')
+            && let (Ok(line), Ok(col)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
+            && let Some(span) = widget_at_cursor(&doc.text, TextPos::new(line, col))
+        {
+            let name = host::input("Wrapper widget name", Some("Widget"))?
+                .ok_or(Error::Cancelled)?;
+            let wrapped = wrap_with_custom_widget(&doc.text, &span, &name).map_err(|e| match e {
+                ExtractError::InvalidName => Error::Invalid("Widget name must be PascalCase".into()),
+                ExtractError::Unsafe(reason) => Error::Failed(reason),
+            })?;
+            action.edits = vec![(
+                doc.path.clone(),
+                vec![TextEdit {
+                    range: to_range(span.span),
+                    text: wrapped,
+                }],
+            )];
         }
         Ok(action)
     }
@@ -460,13 +637,24 @@ impl Providers for crate::FlutterPlugin {
             }
         } else if is_dart(&doc.path, &doc.language) {
             let line = doc.text.lines().nth(at.line as usize).unwrap_or("");
-            if let Some(asset) = quoted_asset_at(line, at.character)
-                && project.exists(asset).unwrap_or(false)
+            if let Some(candidate) = quoted_string_at(line, at.character)
+                && project.exists(candidate).unwrap_or(false)
             {
-                return vec![Location {
-                    path: format!("{root}/{asset}"),
-                    range: Range::default(),
-                }];
+                let is_standard_prefix =
+                    candidate.starts_with("assets/") || candidate.starts_with("packages/");
+                let is_declared_asset = is_standard_prefix
+                    || self.cached_pubspec(&doc.path).is_some_and(|spec| {
+                        spec.assets.iter().any(|a| {
+                            let decl = a.value.trim_start_matches('/');
+                            candidate == decl || (decl.ends_with('/') && candidate.starts_with(decl))
+                        })
+                    });
+                if is_declared_asset {
+                    return vec![Location {
+                        path: format!("{root}/{candidate}"),
+                        range: Range::default(),
+                    }];
+                }
             }
         }
         Vec::new()
@@ -495,27 +683,21 @@ impl Providers for crate::FlutterPlugin {
 
 impl DiagnosticsProvider for crate::FlutterPlugin {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
-        let Some(project) = host::project_of(&doc.path) else {
-            return Vec::new();
-        };
         if is_dart(&doc.path, &doc.language)
             && doc.text.contains("Icons.")
-            && let Ok(pub_yaml) = project.read_file("pubspec.yaml")
+            && let Some(spec) = self.cached_pubspec(&doc.path)
+            && spec.is_flutter_project()
+            && spec.uses_material_design.is_some_and(|(enabled, _)| !enabled)
+            && let Some(first_icon) = find_flutter_icons(&doc.text).into_iter().find(|i| i.full_name.starts_with("Icons."))
         {
-            let spec = Pubspec::parse(&pub_yaml);
-            if spec.is_flutter_project()
-                && spec.uses_material_design.is_some_and(|(enabled, _)| !enabled)
-                && let Some(first_icon) = find_flutter_icons(&doc.text).into_iter().find(|i| i.full_name.starts_with("Icons."))
-            {
-                let mut diag = Diagnostic::new(
-                    to_range(first_icon.span),
-                    Severity::Warning,
-                    "Material `Icons.*` used while `flutter.uses-material-design` is false in pubspec.yaml",
-                );
-                diag.code = Some("uses_material_design_false".into());
-                diag.source = Some("flutter".into());
-                return vec![diag];
-            }
+            let mut diag = Diagnostic::new(
+                to_range(first_icon.span),
+                Severity::Warning,
+                "Material `Icons.*` used while `flutter.uses-material-design` is false in pubspec.yaml",
+            );
+            diag.code = Some("uses_material_design_false".into());
+            diag.source = Some("flutter".into());
+            return vec![diag];
         }
         Vec::new()
     }
@@ -529,10 +711,9 @@ impl FileActions for crate::FlutterPlugin {
         let Some(project) = host::project_of(&doc.path) else {
             return Vec::new();
         };
-        let Ok(yaml) = project.read_file("pubspec.yaml") else {
+        let Some(spec) = self.cached_pubspec(&doc.path) else {
             return Vec::new();
         };
-        let spec = Pubspec::parse(&yaml);
         if !spec.is_flutter_project() {
             return Vec::new();
         }
@@ -568,20 +749,238 @@ impl FileActions for crate::FlutterPlugin {
     }
 }
 
-fn quoted_asset_at(line: &str, col: u32) -> Option<&str> {
-    let byte_col = dart_core::utf16_col_to_byte(line, col);
-    for (start, b) in line.bytes().enumerate() {
-        if (b == b'\'' || b == b'"')
-            && let Some(rel_end) = line[start + 1..].find(b as char)
-        {
-            let end = start + 1 + rel_end;
-            if byte_col >= start && byte_col <= end {
-                let candidate = &line[start + 1..end];
-                if candidate.starts_with("assets/") || candidate.starts_with("packages/") {
-                    return Some(candidate);
+pub(crate) fn collect_declared_assets(project: &openidea_plugin::Project, spec: &Pubspec) -> Vec<String> {
+    let root_prefix = project
+        .root()
+        .ok()
+        .map(|r| format!("{}/", r.trim_end_matches('/')));
+    let mut assets = Vec::new();
+    for entry in &spec.assets {
+        if entry.is_font {
+            continue;
+        }
+        let rel = entry.value.trim_start_matches('/');
+        if rel.ends_with('/') {
+            if let Ok(files) = project.find_files(&format!("{rel}**"), 80) {
+                for f in files {
+                    let norm = root_prefix
+                        .as_deref()
+                        .and_then(|rp| f.strip_prefix(rp))
+                        .unwrap_or(&f)
+                        .trim_start_matches('/');
+                    if norm.starts_with(rel) {
+                        assets.push(norm.to_owned());
+                    }
+                }
+            }
+        } else if project.exists(rel).unwrap_or(false) {
+            assets.push(rel.to_owned());
+        }
+    }
+    assets.sort();
+    assets.dedup();
+    assets
+}
+
+fn inside_string_prefix(before: &str) -> Option<(usize, &str)> {
+    let bytes = before.as_bytes();
+    let mut i = 0usize;
+    let mut open_quote: Option<(u8, usize)> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match open_quote {
+            Some((q, _)) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    open_quote = None;
+                }
+            }
+            None => {
+                if b == b'\'' || b == b'"' {
+                    open_quote = Some((b, i));
                 }
             }
         }
+        i += 1;
+    }
+    open_quote.map(|(_, q_idx)| (q_idx, &before[q_idx + 1..]))
+}
+
+fn ident_prefix_before_cursor(before: &str) -> Option<(usize, &str)> {
+    if inside_string_prefix(before).is_some() || in_line_comment(before) {
+        return None;
+    }
+    let bytes = before.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let prefix = &before[start..];
+    if prefix.len() < 2
+        || !prefix
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return None;
+    }
+    if start > 0 && bytes[start - 1] == b'.' {
+        return None;
+    }
+    Some((start, prefix))
+}
+
+fn in_line_comment(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn collect_import_statements(text: &str) -> Vec<(u32, String)> {
+    let idx = LineIndex::new(text);
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut imports = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        let is_import = bytes[i..].starts_with(b"import")
+            && bytes
+                .get(i + 6)
+                .is_some_and(|c| c.is_ascii_whitespace() || *c == b'\'' || *c == b'"');
+        let is_directive = is_import
+            || ["library", "export", "part"].iter().any(|kw| {
+                bytes[i..].starts_with(kw.as_bytes())
+                    && bytes
+                        .get(i + kw.len())
+                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b';')
+            });
+        if !is_directive {
+            break;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        while i < len {
+            let c = bytes[i];
+            match quote {
+                Some(q) => {
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => {
+                    if c == b'\'' || c == b'"' {
+                        quote = Some(c);
+                    } else if c == b';' {
+                        if is_import {
+                            let end_line = idx.pos_at(text, i).line;
+                            imports.push((end_line, text[start..=i].to_owned()));
+                        }
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    imports
+}
+
+fn import_insert_position(imports: &[(u32, String)]) -> Position {
+    imports
+        .last()
+        .map(|(line, _)| Position::new(line + 1, 0))
+        .unwrap_or_else(|| Position::new(0, 0))
+}
+
+fn already_imports_flutter_gen(imports: &[(u32, String)], import_uri: &str, file_name: &str) -> bool {
+    let slash_file = format!("/{file_name}");
+    imports.iter().any(|(_, stmt)| {
+        stmt.contains(import_uri)
+            || stmt.contains(&slash_file)
+            || stmt.contains(&format!("'{file_name}'"))
+            || stmt.contains(&format!("\"{file_name}\""))
+    })
+}
+
+fn quoted_string_at(line: &str, col: u32) -> Option<&str> {
+    let byte_col = dart_core::utf16_col_to_byte(line, col);
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b {
+                    let end = i;
+                    if byte_col >= start && byte_col <= end {
+                        let inner = &line[start + 1..end];
+                        if !inner.is_empty() {
+                            return Some(inner);
+                        }
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
     }
     None
 }

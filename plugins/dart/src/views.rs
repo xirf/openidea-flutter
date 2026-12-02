@@ -84,6 +84,29 @@ impl Views for crate::DartPlugin {
             );
         }
 
+        if !spec.workspace.is_empty() {
+            items.push(
+                TreeItem::new("sec:workspace", "Workspace Packages")
+                    .icon("folder")
+                    .detail(&format!("{}", spec.workspace.len()))
+                    .expandable(true),
+            );
+            for member in &spec.workspace {
+                let name = member
+                    .path
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&member.path);
+                items.push(
+                    TreeItem::new(&format!("ws:{}", member.path), name)
+                        .parent("sec:workspace")
+                        .icon("package")
+                        .detail(&member.path),
+                );
+            }
+        }
+
         if let Ok(contribs) = host::extension_contributions("xirf.dart.tools")
             && !contribs.is_empty()
         {
@@ -143,6 +166,7 @@ impl Views for crate::DartPlugin {
                     crate::commands::run_pub_add(ctx)?;
                 }
                 "refresh" => {
+                    self.invalidate_project_caches();
                     host::refresh_view(PUB_PACKAGES_VIEW);
                 }
                 _ => {}
@@ -157,6 +181,13 @@ impl Views for crate::DartPlugin {
                     let pubspec_path = format!("{}/pubspec.yaml", root.trim_end_matches('/'));
                     let pos = Position::new(line, 0);
                     let _ = host::open_editor(&pubspec_path, Some(Range::new(pos, pos)));
+                } else if let Some(member_path) = key.strip_prefix("ws:")
+                    && let Some(project) = ctx.project()
+                {
+                    let root = project.root()?;
+                    let rel = member_path.trim_matches('/');
+                    let pubspec_path = format!("{}/{}/pubspec.yaml", root.trim_end_matches('/'), rel);
+                    let _ = host::open_editor(&pubspec_path, None);
                 } else if let Some(rest) = key.strip_prefix("ext:")
                     && let Some((_, plugin_and_cmd)) = rest.split_once(':')
                     && let Some((plugin_id, cmd_id)) = plugin_and_cmd.split_once(':')

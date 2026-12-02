@@ -1,5 +1,8 @@
 use crate::highlighting::setting_bool;
-use dart_core::dart_syntax::{DartFoldKind, RunnableKind, find_directives, find_fold_ranges, find_runnables};
+use dart_core::dart_syntax::{
+    DartFoldKind, RunnableKind, find_directives, find_fold_ranges, find_runnables,
+    sort_dart_imports, toggle_expression_body,
+};
 use dart_core::pubspec::{DiagnosticLevel, Pubspec, sort_dependencies_edit, validate_pubspec};
 use openidea_plugin::diagnostics::DiagnosticsProvider;
 use openidea_plugin::file_actions::{FileAction, FileActions, FileOperation};
@@ -59,6 +62,8 @@ impl Providers for crate::DartPlugin {
                 ("dev_dependencies", "dev_dependencies:\n  $0"),
                 ("dependency_overrides", "dependency_overrides:\n  $0"),
                 ("environment", "environment:\n  sdk: ^3.5.0$0"),
+                ("workspace", "workspace:\n  - $0"),
+                ("resolution", "resolution: workspace$0"),
                 ("sdk", "sdk: flutter$0"),
                 ("path", "path: ../$0"),
                 ("git", "git:\n      url: $0"),
@@ -76,7 +81,7 @@ impl Providers for crate::DartPlugin {
         Vec::new()
     }
 
-    fn code_actions(&mut self, doc: &Document, _selection: Range) -> Vec<CodeAction> {
+    fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
         let mut actions = Vec::new();
         if is_pubspec(&doc.path)
             && let Some((span, replacement)) = sort_dependencies_edit(&doc.text)
@@ -94,6 +99,41 @@ impl Providers for crate::DartPlugin {
                 )],
                 data: None,
             });
+        } else if is_dart(doc) {
+            if let Some((span, replacement)) = sort_dart_imports(&doc.text)
+                && selection.start.line <= span.end.line + 1
+            {
+                actions.push(CodeAction {
+                    title: "Organize Dart imports".into(),
+                    kind: Some("source.organizeImports".into()),
+                    preferred: true,
+                    edits: vec![(
+                        doc.path.clone(),
+                        vec![TextEdit {
+                            range: to_range(span),
+                            text: replacement,
+                        }],
+                    )],
+                    data: None,
+                });
+            }
+            if let Some((title, span, replacement)) =
+                toggle_expression_body(&doc.text, selection.start.line)
+            {
+                actions.push(CodeAction {
+                    title: title.into(),
+                    kind: Some("refactor".into()),
+                    preferred: false,
+                    edits: vec![(
+                        doc.path.clone(),
+                        vec![TextEdit {
+                            range: to_range(span),
+                            text: replacement,
+                        }],
+                    )],
+                    data: None,
+                });
+            }
         }
         actions
     }
@@ -107,6 +147,21 @@ impl Providers for crate::DartPlugin {
                     && at.character >= span.start.character
                     && at.character <= span.end.character
                     && let Some((abs, _)) = resolve_relative_project_path(&doc.path, &format!("{path}/pubspec.yaml"))
+                {
+                    return vec![Location {
+                        path: abs,
+                        range: Range::default(),
+                    }];
+                }
+            }
+            for member in spec.workspace {
+                if member.span.start.line == at.line
+                    && at.character >= member.span.start.character
+                    && at.character <= member.span.end.character
+                    && let Some((abs, _)) = resolve_relative_project_path(
+                        &doc.path,
+                        &format!("{}/pubspec.yaml", member.path.trim_end_matches('/')),
+                    )
                 {
                     return vec![Location {
                         path: abs,
@@ -136,8 +191,15 @@ impl Providers for crate::DartPlugin {
         if !is_dart(doc) {
             return Vec::new();
         }
+        let is_flutter = self
+            .cached_pubspec(&doc.path)
+            .is_some_and(|spec| spec.is_flutter_project());
         find_runnables(&doc.text)
             .into_iter()
+            .filter(|r| {
+                r.kind != RunnableKind::TestWidget
+                    && (!is_flutter || r.kind == RunnableKind::Main)
+            })
             .map(|r| LineMarker {
                 line: r.line,
                 icon: Some("run".into()),
@@ -232,10 +294,9 @@ impl FileActions for crate::DartPlugin {
         if project.exists(&test_rel).unwrap_or(false) {
             return Vec::new();
         }
-        let pkg = project
-            .read_file("pubspec.yaml")
-            .ok()
-            .and_then(|y| Pubspec::parse(&y).name.map(|(n, _)| n))
+        let pkg = self
+            .cached_pubspec(&doc.path)
+            .and_then(|s| s.name.map(|(n, _)| n))
             .unwrap_or_else(|| "app".into());
         let stub = format!(
             "import 'package:test/test.dart';\nimport 'package:{pkg}/{inner}';\n\nvoid main() {{\n  test('works', () {{\n    // TODO: implement test\n  }});\n}}\n"
@@ -293,11 +354,19 @@ impl LanguageFeatures for crate::DartPlugin {
         if !(doc.language == "dart" || doc.path.ends_with(".dart")) {
             return Vec::new();
         }
+        let is_flutter = self
+            .cached_pubspec(&doc.path)
+            .is_some_and(|spec| spec.is_flutter_project());
         find_runnables(&doc.text)
             .into_iter()
-            .map(|r| {
+            .filter_map(|r| {
+                if r.kind == RunnableKind::TestWidget
+                    || (is_flutter && r.kind != RunnableKind::Main)
+                {
+                    return None;
+                }
                 let range = Range::new(Position::new(r.line, 0), Position::new(r.line, 0));
-                match r.kind {
+                Some(match r.kind {
                     RunnableKind::Main => CodeLens {
                         range,
                         title: "Run".into(),
@@ -316,7 +385,7 @@ impl LanguageFeatures for crate::DartPlugin {
                             argument: Some(arg),
                         }
                     }
-                }
+                })
             })
             .collect()
     }
@@ -327,8 +396,15 @@ impl LanguageFeatures for crate::DartPlugin {
         {
             return Vec::new();
         }
+        let is_flutter = self
+            .cached_pubspec(&doc.path)
+            .is_some_and(|spec| spec.is_flutter_project());
         find_runnables(&doc.text)
             .into_iter()
+            .filter(|r| {
+                r.kind != RunnableKind::TestWidget
+                    && (!is_flutter || r.kind == RunnableKind::Main)
+            })
             .map(|r| {
                 let (command, argument) = match r.kind {
                     RunnableKind::Main => ("run-target".into(), Some(doc.path.clone())),
@@ -355,7 +431,7 @@ impl LanguageFeatures for crate::DartPlugin {
     fn document_links(&mut self, doc: &LfDoc) -> Vec<DocumentLink> {
         if is_pubspec(&doc.path) {
             let spec = Pubspec::parse(&doc.text);
-            return spec
+            let mut links: Vec<DocumentLink> = spec
                 .dependencies
                 .into_iter()
                 .filter_map(|d| {
@@ -368,6 +444,18 @@ impl LanguageFeatures for crate::DartPlugin {
                     })
                 })
                 .collect();
+            for member in spec.workspace {
+                if let Some((abs, _)) = resolve_relative_project_path(
+                    &doc.path,
+                    &format!("{}/pubspec.yaml", member.path.trim_end_matches('/')),
+                ) {
+                    links.push(DocumentLink {
+                        range: to_range(member.span),
+                        target: abs,
+                    });
+                }
+            }
+            return links;
         }
         if doc.language == "dart" || doc.path.ends_with(".dart") {
             return find_directives(&doc.text)

@@ -42,6 +42,13 @@ pub struct PubspecAsset {
     pub is_font: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PubspecWorkspaceMember {
+    pub path: String,
+    pub line: u32,
+    pub span: TextSpan,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pubspec {
     pub name: Option<(String, TextSpan)>,
@@ -49,11 +56,14 @@ pub struct Pubspec {
     pub description: Option<String>,
     pub sdk_constraint: Option<(String, TextSpan)>,
     pub flutter_constraint: Option<(String, TextSpan)>,
+    pub resolution: Option<(String, TextSpan)>,
+    pub workspace: Vec<PubspecWorkspaceMember>,
     pub dependencies: Vec<PubspecDependency>,
     pub has_flutter_section: bool,
     pub uses_material_design: Option<(bool, TextSpan)>,
     pub assets: Vec<PubspecAsset>,
     pub flutter_section_line: Option<u32>,
+    pub flutter_gen_output: Option<String>,
 }
 
 impl Pubspec {
@@ -104,6 +114,15 @@ impl Pubspec {
                             top_section = None;
                         }
                         "environment" => top_section = Some(TopSection::Environment),
+                        "resolution" => {
+                            let clean = unquote_yaml(val);
+                            if !clean.is_empty() {
+                                let span = span_for_unquoted(line_u32, line, val_col, val);
+                                out.resolution = Some((clean.to_owned(), span));
+                            }
+                            top_section = None;
+                        }
+                        "workspace" => top_section = Some(TopSection::Workspace),
                         "dependencies" => top_section = Some(TopSection::Deps(DepSection::Dependencies)),
                         "dev_dependencies" => top_section = Some(TopSection::Deps(DepSection::DevDependencies)),
                         "dependency_overrides" => {
@@ -114,6 +133,7 @@ impl Pubspec {
                             out.flutter_section_line = Some(line_u32);
                             top_section = Some(TopSection::Flutter);
                         }
+                        "flutter_gen" => top_section = Some(TopSection::FlutterGen),
                         _ => top_section = Some(TopSection::Other),
                     }
                 }
@@ -240,6 +260,34 @@ impl Pubspec {
                         }
                     }
                 }
+                Some(TopSection::Workspace) => {
+                    if let Some(rest) = trimmed.strip_prefix('-') {
+                        let item = rest.trim();
+                        if !item.is_empty() {
+                            let raw_start = stripped.find('-').unwrap_or(indent) + 1;
+                            let val_offset = raw_start
+                                + (stripped[raw_start..].len() - stripped[raw_start..].trim_start().len());
+                            let clean = unquote_yaml(item);
+                            if !clean.is_empty() {
+                                out.workspace.push(PubspecWorkspaceMember {
+                                    path: clean.to_owned(),
+                                    line: line_u32,
+                                    span: span_for_unquoted(line_u32, line, val_offset, item),
+                                });
+                            }
+                        }
+                    }
+                }
+                Some(TopSection::FlutterGen) => {
+                    if let Some((key, val, _)) = split_yaml_kv(stripped, indent)
+                        && key == "output"
+                    {
+                        let clean = unquote_yaml(val).trim();
+                        if !clean.is_empty() {
+                            out.flutter_gen_output = Some(clean.to_owned());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -267,8 +315,10 @@ impl Pubspec {
 #[derive(Clone, Copy)]
 enum TopSection {
     Environment,
+    Workspace,
     Deps(DepSection),
     Flutter,
+    FlutterGen,
     Other,
 }
 
@@ -372,6 +422,18 @@ where
                 level: DiagnosticLevel::Warning,
                 code: if asset.is_font { "missing_font_asset" } else { "missing_flutter_asset" },
                 message: format!("Flutter asset path `{}` was not found in the project", asset.value),
+            });
+        }
+    }
+
+    for member in &spec.workspace {
+        let trimmed = member.path.trim_end_matches('/');
+        if !path_exists(&format!("{trimmed}/pubspec.yaml")) && !path_exists(trimmed) {
+            diags.push(PubspecDiagnostic {
+                span: member.span,
+                level: DiagnosticLevel::Warning,
+                code: "missing_workspace_member",
+                message: format!("Workspace member `{}` does not exist", member.path),
             });
         }
     }
@@ -640,5 +702,43 @@ dependencies:
   zeta: ^1.0.0
 "
         );
+    }
+
+    #[test]
+    fn parses_and_validates_pub_workspaces() {
+        let yaml = "\
+name: mono_root
+environment:
+  sdk: ^3.6.0
+workspace:
+  - packages/core
+  - packages/missing
+";
+        let spec = Pubspec::parse(yaml);
+        assert_eq!(spec.workspace.len(), 2);
+        assert_eq!(spec.workspace[0].path, "packages/core");
+        assert_eq!(spec.workspace[1].path, "packages/missing");
+
+        let diags = validate_pubspec(&spec, |p| p == "packages/core/pubspec.yaml");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "missing_workspace_member");
+        assert!(diags[0].message.contains("packages/missing"));
+
+        let member_yaml = "\
+name: core
+environment:
+  sdk: ^3.6.0
+resolution: workspace
+";
+        let member = Pubspec::parse(member_yaml);
+        assert_eq!(member.resolution.as_ref().map(|(r, _)| r.as_str()), Some("workspace"));
+
+        let fg_yaml = "\
+name: app
+flutter_gen:
+  output: lib/generated/
+";
+        let fg_spec = Pubspec::parse(fg_yaml);
+        assert_eq!(fg_spec.flutter_gen_output.as_deref(), Some("lib/generated/"));
     }
 }

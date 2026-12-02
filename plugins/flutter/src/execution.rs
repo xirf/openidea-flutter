@@ -10,6 +10,7 @@ use openidea_plugin::{
 
 impl LaunchConfigurations for crate::FlutterPlugin {
     fn launch_configurations(&mut self, project_root: &str) -> Vec<PluginLaunchConfiguration> {
+        self.invalidate_project_caches();
         let Some(project) = host::project_of(project_root) else {
             return Vec::new();
         };
@@ -22,6 +23,7 @@ impl LaunchConfigurations for crate::FlutterPlugin {
         let use_fvm = setting_bool("useFvm", true);
         let has_fvm = project.exists(".fvm").unwrap_or(false);
         let (flutter_prog, prefix) = resolve_program("flutter", sdk.as_deref(), use_fvm, has_fvm);
+        self.test_prefix = prefix.clone();
 
         let with_prefix = |rest: &[&str]| -> Vec<String> {
             let mut args = prefix.clone();
@@ -121,7 +123,9 @@ impl TestResults for crate::FlutterPlugin {
         if config != "flutter-test" && config != "flutter-integration-test" {
             return None;
         }
-        build_test_filter_args(&["test", "--machine"], tests)
+        let mut base: Vec<&str> = self.test_prefix.iter().map(String::as_str).collect();
+        base.extend(["test", "--machine"]);
+        build_test_filter_args(&base, tests)
     }
 }
 

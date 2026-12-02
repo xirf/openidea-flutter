@@ -143,9 +143,28 @@ pub fn run_build(ctx: &Invocation, target: &str) -> Result<Option<String>, Error
 }
 
 pub fn pick_and_build(ctx: &Invocation) -> Result<Option<String>, Error> {
-    let items: Vec<PickItem> = BUILD_TARGETS
-        .iter()
-        .map(|(k, label)| PickItem::new(k, label))
+    let default_target = setting_str("defaultBuildTarget");
+    let mut ordered: Vec<(&str, &str, bool)> = Vec::with_capacity(BUILD_TARGETS.len());
+    if let Some(ref def) = default_target
+        && let Some(&(k, label)) = BUILD_TARGETS.iter().find(|(k, _)| k == def)
+    {
+        ordered.push((k, label, true));
+    }
+    for &(k, label) in BUILD_TARGETS {
+        if default_target.as_deref() != Some(k) {
+            ordered.push((k, label, false));
+        }
+    }
+    let items: Vec<PickItem> = ordered
+        .into_iter()
+        .map(|(k, label, is_default)| {
+            let item = PickItem::new(k, label);
+            if is_default {
+                item.description("Default build target")
+            } else {
+                item
+            }
+        })
         .collect();
     let target = host::pick("Select Flutter Build Target", &items)?.ok_or(Error::Cancelled)?;
     run_build(ctx, &target)
@@ -176,7 +195,10 @@ pub fn run_attach(ctx: &Invocation) -> Result<Option<String>, Error> {
 }
 
 pub fn run_flutter_test(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    let mut args = vec!["test".to_owned(), "--machine".to_owned()];
+    let (_, mut args) = active_project(ctx)
+        .map(|p| resolve_flutter_tool(&p))
+        .unwrap_or_else(|_| (String::new(), Vec::new()));
+    args.extend(["test".to_owned(), "--machine".to_owned()]);
     if let Some(extra) = setting_str("additionalRunArgs") {
         args.extend(extra.split_whitespace().map(str::to_owned));
     }
@@ -184,6 +206,11 @@ pub fn run_flutter_test(ctx: &Invocation, arg: Option<&str>) -> Result<Option<St
         if let Some(name) = arg.strip_prefix("name:") {
             args.push("--plain-name".into());
             args.push(name.to_owned());
+            if let Some(ed) = ctx.editor()
+                && ed.path().ends_with("_test.dart")
+            {
+                args.push(ed.path());
+            }
         } else {
             args.push(arg.to_owned());
         }
@@ -225,13 +252,16 @@ pub fn launch_emulator(plugin: &mut crate::FlutterPlugin, ctx: &Invocation) -> R
     Ok(None)
 }
 
-pub fn refresh_devices_and_emulators(plugin: &mut crate::FlutterPlugin, project: &Project) {
+pub fn refresh_devices(plugin: &mut crate::FlutterPlugin, project: &Project) {
     if let Ok(out) = run_flutter_captured(project, &["devices".into(), "--machine".into()]) {
         let parsed = parse_devices_json(&out.stdout);
         if !parsed.is_empty() {
             plugin.devices = parsed;
         }
     }
+}
+
+pub fn refresh_emulators(plugin: &mut crate::FlutterPlugin, project: &Project) {
     if let Ok(out) = run_flutter_captured(project, &["emulators".into()]) {
         let parsed = parse_emulators_output(&out.stdout);
         if !parsed.is_empty() {

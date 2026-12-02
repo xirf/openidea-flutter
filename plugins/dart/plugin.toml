@@ -113,6 +113,16 @@ id = "create-test-file"
 title = "Dart: Create Paired Test File"
 category = "Dart"
 
+[[contributes.commands]]
+id = "organize-imports"
+title = "Dart: Organize Imports"
+category = "Dart"
+
+[[contributes.commands]]
+id = "toggle-test-file"
+title = "Dart: Go to Test / Source"
+category = "Dart"
+
 [[contributes.menus]]
 menu = "tools"
 command = "pub-get"
@@ -158,6 +168,18 @@ when = "editorLang == dart"
 submenu = "Dart"
 
 [[contributes.menus]]
+menu = "editor.context"
+command = "organize-imports"
+when = "editorLang == dart"
+submenu = "Dart"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "toggle-test-file"
+when = "editorLang == dart"
+submenu = "Dart"
+
+[[contributes.menus]]
 menu = "projectView.context"
 command = "pub-get"
 submenu = "Dart"
@@ -176,6 +198,11 @@ mac = "Meta+Alt+P"
 command = "dart-format"
 key = "Ctrl+Alt+L"
 mac = "Meta+Alt+L"
+
+[[contributes.keymaps]]
+command = "organize-imports"
+key = "Ctrl+Alt+O"
+mac = "Meta+Alt+O"
 
 [[contributes.statusBar]]
 id = "dart-status"

@@ -8,10 +8,20 @@ mod mcp;
 mod views;
 
 use dart_core::cli::{DeviceEntry, DoctorSection, EmulatorEntry};
+use dart_core::pubspec::Pubspec;
 use dart_core::test_json::TestJsonParser;
 use openidea_plugin::{
     ConsoleRule, Context, Error, Event, EventKind, Invocation, Plugin, host, register_plugin,
 };
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlutterGenSymbol {
+    pub name: String,
+    pub file_name: String,
+    pub import_uri: String,
+    pub doc: String,
+}
 
 #[derive(Default)]
 pub struct FlutterPlugin {
@@ -20,6 +30,175 @@ pub struct FlutterPlugin {
     pub doctor: Vec<DoctorSection>,
     pub test_parser: TestJsonParser,
     pub last_test_config: Option<String>,
+    pub test_prefix: Vec<String>,
+    pub pubspec_cache: HashMap<String, Option<Pubspec>>,
+    pub asset_cache: HashMap<String, Vec<String>>,
+    pub flutter_gen_cache: HashMap<String, Vec<FlutterGenSymbol>>,
+}
+
+impl FlutterPlugin {
+    pub fn invalidate_project_caches(&mut self) {
+        self.pubspec_cache.clear();
+        self.asset_cache.clear();
+        self.flutter_gen_cache.clear();
+    }
+
+    pub fn cached_pubspec(&mut self, path: &str) -> Option<Pubspec> {
+        let project = host::project_of(path)?;
+        let root = project.root().ok()?;
+        if let Some(cached) = self.pubspec_cache.get(&root) {
+            return cached.clone();
+        }
+        let parsed = project
+            .read_file("pubspec.yaml")
+            .ok()
+            .map(|yaml| Pubspec::parse(&yaml));
+        self.pubspec_cache.insert(root, parsed.clone());
+        parsed
+    }
+
+    pub fn cached_declared_assets(&mut self, path: &str) -> Vec<String> {
+        let Some(project) = host::project_of(path) else {
+            return Vec::new();
+        };
+        let Ok(root) = project.root() else {
+            return Vec::new();
+        };
+        if let Some(cached) = self.asset_cache.get(&root) {
+            return cached.clone();
+        }
+        let Some(spec) = self.cached_pubspec(path) else {
+            return Vec::new();
+        };
+        let assets = editor::collect_declared_assets(&project, &spec);
+        self.asset_cache.insert(root, assets.clone());
+        assets
+    }
+
+    pub fn cached_flutter_gen_symbols(&mut self, path: &str) -> Vec<FlutterGenSymbol> {
+        let Some(project) = host::project_of(path) else {
+            return Vec::new();
+        };
+        let Ok(root) = project.root() else {
+            return Vec::new();
+        };
+        if let Some(cached) = self.flutter_gen_cache.get(&root) {
+            return cached.clone();
+        }
+        let Some(spec) = self.cached_pubspec(path) else {
+            return Vec::new();
+        };
+        let Some((pkg, _)) = &spec.name else {
+            self.flutter_gen_cache.insert(root, Vec::new());
+            return Vec::new();
+        };
+
+        let raw_dir = spec.flutter_gen_output.as_deref().unwrap_or("lib/gen/");
+        let norm_dir = raw_dir.replace('\\', "/");
+        let trimmed_dir = norm_dir.trim_start_matches("./").trim_matches('/');
+        let under_lib = if trimmed_dir == "lib" {
+            Some("")
+        } else {
+            trimmed_dir.strip_prefix("lib/")
+        };
+
+        let mut symbols = Vec::new();
+        if let Some(under_lib) = under_lib {
+            for file_name in ["assets.gen.dart", "fonts.gen.dart", "colors.gen.dart"] {
+                let file_rel = if under_lib.is_empty() {
+                    format!("lib/{file_name}")
+                } else {
+                    format!("lib/{under_lib}/{file_name}")
+                };
+                let import_uri = if under_lib.is_empty() {
+                    format!("package:{pkg}/{file_name}")
+                } else {
+                    format!("package:{pkg}/{under_lib}/{file_name}")
+                };
+                if let Ok(content) = project.read_file(&file_rel) {
+                    symbols.extend(extract_flutter_gen_symbols(&content, file_name, &import_uri));
+                }
+            }
+        }
+
+        self.flutter_gen_cache.insert(root, symbols.clone());
+        symbols
+    }
+}
+
+fn extract_flutter_gen_symbols(
+    content: &str,
+    file_name: &str,
+    import_uri: &str,
+) -> Vec<FlutterGenSymbol> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let after_mods = trimmed
+            .strip_prefix("abstract ")
+            .unwrap_or(trimmed)
+            .strip_prefix("final ")
+            .unwrap_or_else(|| trimmed.strip_prefix("abstract ").unwrap_or(trimmed));
+        if let Some(rest) = after_mods.strip_prefix("class ") {
+            let name: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty()
+                && !name.starts_with('$')
+                && !name.starts_with('_')
+                && !matches!(
+                    name.as_str(),
+                    "AssetGenImage"
+                        | "AssetGenImageAnimation"
+                        | "SvgGenImage"
+                        | "LottieGenImage"
+                        | "RiveGenImage"
+                )
+            {
+                let mut members = Vec::new();
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let body_line = lines[j];
+                    if body_line.starts_with('}') {
+                        break;
+                    }
+                    let body_trimmed = body_line.trim();
+                    if let Some(before_eq) = body_trimmed.strip_prefix("static const ").and_then(|s| s.split('=').next())
+                        && let Some(member) = before_eq.split_whitespace().last()
+                    {
+                        let clean_member = member.trim_end_matches(';');
+                        if !clean_member.is_empty() && members.len() < 12 {
+                            members.push(clean_member.to_owned());
+                        }
+                    }
+                    j += 1;
+                }
+                let mut doc = format!("**{name}** (`{import_uri}`)");
+                if !members.is_empty() {
+                    doc.push_str("\n\nMembers:\n");
+                    for m in &members {
+                        doc.push_str(&format!("- `{name}.{m}`\n"));
+                    }
+                }
+                out.push(FlutterGenSymbol {
+                    name,
+                    file_name: file_name.to_owned(),
+                    import_uri: import_uri.to_owned(),
+                    doc,
+                });
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out
 }
 
 impl Plugin for FlutterPlugin {
@@ -49,10 +228,22 @@ impl Plugin for FlutterPlugin {
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
-            "pub-get" => commands::run_flutter_pub(ctx, "get"),
-            "pub-upgrade" => commands::run_flutter_pub(ctx, "upgrade"),
+            "pub-get" => {
+                let res = commands::run_flutter_pub(ctx, "get");
+                self.invalidate_project_caches();
+                res
+            }
+            "pub-upgrade" => {
+                let res = commands::run_flutter_pub(ctx, "upgrade");
+                self.invalidate_project_caches();
+                res
+            }
             "pub-outdated" => commands::run_flutter_pub(ctx, "outdated"),
-            "clean" => commands::run_simple(ctx, "flutter clean", &["clean"]),
+            "clean" => {
+                let res = commands::run_simple(ctx, "flutter clean", &["clean"]);
+                self.invalidate_project_caches();
+                res
+            }
             "doctor" => commands::run_doctor(self, ctx),
             "gen-l10n" => commands::run_simple(ctx, "flutter gen-l10n", &["gen-l10n"]),
             "upgrade" => commands::run_simple(ctx, "flutter upgrade", &["upgrade"]),
@@ -79,10 +270,13 @@ impl Plugin for FlutterPlugin {
 
     fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
         for ev in events {
-            if let Event::FileSaved(path) = ev
-                && path.ends_with("pubspec.yaml")
-            {
-                host::refresh_view(views::FLUTTER_TOOLS_VIEW);
+            if let Event::FileSaved(path) = ev {
+                if path.ends_with("pubspec.yaml") {
+                    self.invalidate_project_caches();
+                    host::refresh_view(views::FLUTTER_TOOLS_VIEW);
+                } else if path.ends_with(".gen.dart") {
+                    self.flutter_gen_cache.clear();
+                }
             }
         }
     }
@@ -140,15 +334,17 @@ class CounterCard extends StatelessWidget {
         plugin.activate(&Context::default()).unwrap();
         assert_eq!(host.console_rules().len(), 4);
 
-        let hints = plugin.inlay_hints(
-            &InlayDoc {
-                path: "/app/lib/counter.dart".into(),
-                language: "dart".into(),
-                version: 1,
-                text: SAMPLE_WIDGET.into(),
-            },
-            Range::new(Position::new(0, 0), Position::new(20, 0)),
-        );
+        let inlay_doc = InlayDoc {
+            path: "/app/lib/counter.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: SAMPLE_WIDGET.into(),
+        };
+        let inlay_range = Range::new(Position::new(0, 0), Position::new(20, 0));
+        assert!(plugin.inlay_hints(&inlay_doc, inlay_range).is_empty());
+
+        host.set_setting("closingLabels", "true");
+        let hints = plugin.inlay_hints(&inlay_doc, inlay_range);
         assert!(hints.iter().any(|h| h.label == " // Icon"));
         assert!(hints.iter().any(|h| h.label == " // Container"));
 
@@ -348,5 +544,250 @@ class Home extends StatelessWidget {
             Range::new(Position::new(8, 12), Position::new(8, 12)),
         );
         assert!(!actions.iter().any(|a| a.title.starts_with("Extract Flutter Widget")));
+    }
+
+    #[test]
+    fn fvm_select_tests_expanded_widget_actions_assets_and_test_lenses() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "editor.write",
+            "process:flutter",
+            "process:fvm",
+        ]);
+        host.set_project_root(Some("/app"));
+        host.add_dir(".fvm");
+        host.add_file(
+            "pubspec.yaml",
+            "name: my_app\ndependencies:\n  flutter:\n    sdk: flutter\n  flutter_bloc: ^8.0.0\nflutter:\n  assets:\n    - images/\n",
+        );
+        host.add_file("images/logo.png", "png");
+
+        let mut plugin = FlutterPlugin::default();
+        let configs = plugin.launch_configurations("/app");
+        let ft = configs.iter().find(|c| c.config.id == "flutter-test").unwrap();
+        assert_eq!(ft.config.program, "fvm");
+        assert_eq!(ft.config.args, vec!["flutter", "test", "--machine"]);
+
+        // select_tests preserves FVM prefix
+        let filtered = plugin
+            .select_tests("flutter-test", &[vec!["test/widget_test.dart".into(), "renders".into()]])
+            .unwrap();
+        assert_eq!(
+            filtered,
+            vec!["flutter", "test", "--machine", "--plain-name", "renders"]
+        );
+
+        // Code actions: Row/Column swap, Move up/down, Wrap with Widget..., conditional BlocBuilder
+        let widget_src = "\
+import 'package:flutter/material.dart';
+
+class Demo extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Text('A'),
+        Text('B'),
+      ],
+    );
+  }
+}
+";
+        let doc = Document {
+            path: "/app/lib/demo.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: widget_src.into(),
+        };
+        let row_actions = plugin.code_actions(&doc, Range::new(Position::new(5, 13), Position::new(5, 13)));
+        assert!(row_actions.iter().any(|a| a.title == "Convert to Column"));
+        assert!(row_actions.iter().any(|a| a.title == "Wrap with BlocBuilder"));
+        assert!(row_actions.iter().any(|a| a.title == "Wrap with SingleChildScrollView"));
+
+        let wrap_custom = row_actions
+            .iter()
+            .find(|a| a.title == "Wrap with Widget...")
+            .unwrap()
+            .clone();
+        host.answer_next_prompt(Some(&["CustomShell"]));
+        let resolved = plugin.resolve_code_action(&doc, wrap_custom).unwrap();
+        assert!(resolved.edits[0].1[0].text.starts_with("CustomShell(\n"));
+
+        let first_child_actions =
+            plugin.code_actions(&doc, Range::new(Position::new(7, 10), Position::new(7, 10)));
+        assert!(first_child_actions.iter().any(|a| a.title == "Move widget down"));
+        assert!(!first_child_actions.iter().any(|a| a.title == "Move widget up"));
+
+        // Asset completion & Go-to-Definition for custom declared asset dir
+        let asset_items = plugin.completion(
+            &Document {
+                path: "/app/lib/demo.dart".into(),
+                language: "dart".into(),
+                version: 1,
+                text: "Image.asset('images/".into(),
+            },
+            Position::new(0, 20),
+            Some("/"),
+        );
+        assert!(asset_items.iter().any(|i| i.label == "images/logo.png"));
+
+        let defs = plugin.definition(
+            &Document {
+                path: "/app/lib/demo.dart".into(),
+                language: "dart".into(),
+                version: 1,
+                text: "Image.asset('images/logo.png')".into(),
+            },
+            Position::new(0, 16),
+        );
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].path, "/app/images/logo.png");
+
+        // FlutterPlugin owns test() and testWidgets() lenses in Flutter projects
+        let test_src = "\
+void main() {
+  test('unit', () {});
+  testWidgets('widget', (t) async {});
+}
+";
+        let lenses = plugin.code_lenses(&LfDoc {
+            path: "/app/test/demo_test.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: test_src.into(),
+        });
+        assert_eq!(lenses.len(), 2);
+        assert!(lenses.iter().all(|l| l.command == "run-widget-test"));
+    }
+
+    #[test]
+    fn splits_device_vs_emulator_refresh_and_caches_pubspec_until_saved() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events", "process:flutter"]);
+        host.set_project_root(Some("/app"));
+        host.add_file(
+            "pubspec.yaml",
+            "name: my_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let calls_ref = calls.clone();
+        host.on_process("flutter", move |args, _| {
+            calls_ref.lock().unwrap().push(args.to_vec());
+            if args.first().map(String::as_str) == Some("devices") {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: r#"[{"id":"macos","name":"macOS","targetPlatform":"darwin","emulator":false,"isSupported":true}]"#.into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "Pixel_8 • Pixel 8 • Google • android\n".into(),
+                    stderr: String::new(),
+                })
+            }
+        });
+
+        let mut plugin = FlutterPlugin::default();
+        plugin
+            .handle(
+                views::FLUTTER_TOOLS_VIEW,
+                ViewEvent::Activate("cmd:refresh-devices".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0], vec!["devices", "--machine"]);
+        assert_eq!(plugin.devices.len(), 1);
+        assert!(plugin.emulators.is_empty());
+
+        plugin
+            .handle(
+                views::FLUTTER_TOOLS_VIEW,
+                ViewEvent::Activate("cmd:refresh-emulators".into()),
+                &host.invocation(),
+            )
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(calls.lock().unwrap()[1], vec!["emulators"]);
+        assert_eq!(plugin.emulators.len(), 1);
+
+        // Pubspec cache persists across provider calls and invalidates on pubspec FileSaved
+        let doc = Document {
+            path: "/app/lib/main.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: "Container(child: const Text('hi'))".into(),
+        };
+        let initial_actions = plugin.code_actions(&doc, Range::new(Position::new(0, 2), Position::new(0, 2)));
+        assert!(!initial_actions.iter().any(|a| a.title == "Wrap with BlocBuilder"));
+
+        host.add_file(
+            "pubspec.yaml",
+            "name: my_app\ndependencies:\n  flutter:\n    sdk: flutter\n  flutter_bloc: ^8.0.0\n",
+        );
+        let still_cached = plugin.code_actions(&doc, Range::new(Position::new(0, 2), Position::new(0, 2)));
+        assert!(!still_cached.iter().any(|a| a.title == "Wrap with BlocBuilder"));
+
+        plugin.handle_events(&[Event::FileSaved("/app/pubspec.yaml".into())], &host.invocation());
+        let refreshed_actions = plugin.code_actions(&doc, Range::new(Position::new(0, 2), Position::new(0, 2)));
+        assert!(refreshed_actions.iter().any(|a| a.title == "Wrap with BlocBuilder"));
+    }
+
+    #[test]
+    fn completes_flutter_gen_symbols_with_auto_import_and_skips_when_already_imported() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/app"));
+        host.add_file(
+            "pubspec.yaml",
+            "name: my_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+        host.add_file(
+            "lib/gen/assets.gen.dart",
+            "\
+class AssetGenImage { const AssetGenImage(); }
+
+abstract final class Assets {
+  static const $AssetsImagesGen images = $AssetsImagesGen();
+  static const String shorebird = 'shorebird.yaml';
+}
+",
+        );
+        host.add_file(
+            "lib/gen/fonts.gen.dart",
+            "\
+abstract final class FontFamily {
+  static const String inter = 'Inter';
+}
+",
+        );
+
+        let mut plugin = FlutterPlugin::default();
+        let unimported = Document {
+            path: "/app/lib/home.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: "import 'package:flutter/material.dart';\n\nWidget f() => Assets\n".into(),
+        };
+        let items = plugin.completion(&unimported, Position::new(2, 20), None);
+        let assets_item = items.iter().find(|i| i.label == "Assets").expect("Assets item");
+        assert_eq!(assets_item.sort_text.as_deref(), Some("0000_Assets"));
+        assert_eq!(assets_item.additional_edits.len(), 1);
+        assert_eq!(assets_item.additional_edits[0].range.start, Position::new(1, 0));
+        assert_eq!(
+            assets_item.additional_edits[0].text,
+            "import 'package:my_app/gen/assets.gen.dart';\n"
+        );
+        assert!(!items.iter().any(|i| i.label == "AssetGenImage"));
+
+        let imported = Document {
+            path: "/app/lib/home.dart".into(),
+            language: "dart".into(),
+            version: 1,
+            text: "import 'package:flutter/material.dart';\nimport 'package:my_app/gen/assets.gen.dart';\n\nWidget f() => Assets\n".into(),
+        };
+        let items_after = plugin.completion(&imported, Position::new(3, 20), None);
+        assert!(!items_after.iter().any(|i| i.label == "Assets"));
     }
 }
