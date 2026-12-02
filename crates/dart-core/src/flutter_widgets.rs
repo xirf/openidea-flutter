@@ -71,6 +71,57 @@ impl WrapKind {
         }
     }
 
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+            Self::Padding => "padding",
+            Self::Center => "center",
+            Self::SizedBox => "sized_box",
+            Self::Column => "column",
+            Self::Row => "row",
+            Self::Expanded => "expanded",
+            Self::Flexible => "flexible",
+            Self::SingleChildScrollView => "single_child_scroll_view",
+            Self::SafeArea => "safe_area",
+            Self::Stack => "stack",
+            Self::Align => "align",
+            Self::ListView => "list_view",
+            Self::InkWell => "ink_well",
+            Self::ValueListenableBuilder => "value_listenable_builder",
+            Self::Builder => "builder",
+            Self::StreamBuilder => "stream_builder",
+            Self::FutureBuilder => "future_builder",
+            Self::BlocBuilder => "bloc_builder",
+            Self::Consumer => "consumer",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "container" => Some(Self::Container),
+            "padding" => Some(Self::Padding),
+            "center" => Some(Self::Center),
+            "sized_box" => Some(Self::SizedBox),
+            "column" => Some(Self::Column),
+            "row" => Some(Self::Row),
+            "expanded" => Some(Self::Expanded),
+            "flexible" => Some(Self::Flexible),
+            "single_child_scroll_view" => Some(Self::SingleChildScrollView),
+            "safe_area" => Some(Self::SafeArea),
+            "stack" => Some(Self::Stack),
+            "align" => Some(Self::Align),
+            "list_view" => Some(Self::ListView),
+            "ink_well" => Some(Self::InkWell),
+            "value_listenable_builder" => Some(Self::ValueListenableBuilder),
+            "builder" => Some(Self::Builder),
+            "stream_builder" => Some(Self::StreamBuilder),
+            "future_builder" => Some(Self::FutureBuilder),
+            "bloc_builder" => Some(Self::BlocBuilder),
+            "consumer" => Some(Self::Consumer),
+            _ => None,
+        }
+    }
+
     pub const ALL: [Self; 18] = [
         Self::Container,
         Self::Padding,
@@ -241,6 +292,33 @@ pub fn swap_row_column(text: &str, span: &WidgetSpan) -> Option<(&'static str, T
         LineIndex::new(text).span(text, abs_start, abs_end),
         replacement.to_owned(),
     ))
+}
+
+/// Returns `(can_move_up, can_move_down)` for `span` within its innermost enclosing
+/// `children: [...]` list without allocating replacement strings or building a `LineIndex`.
+pub fn can_move_widget_in_children(text: &str, span: &WidgetSpan) -> (bool, bool) {
+    let Some((open_bracket, close_bracket)) = find_enclosing_children_list(text, span) else {
+        return (false, false);
+    };
+    let elems = split_list_elements(text, open_bracket + 1, close_bracket);
+    if elems.len() < 2 {
+        return (false, false);
+    }
+    let Some(idx) = elems
+        .iter()
+        .position(|&(s, e)| s <= span.start_byte && span.close_paren_byte < e)
+    else {
+        return (false, false);
+    };
+    let valid_pair = |(first, second): ((usize, usize), (usize, usize))| {
+        text.is_char_boundary(first.0)
+            && text.is_char_boundary(first.1)
+            && text.is_char_boundary(second.0)
+            && text.is_char_boundary(second.1)
+    };
+    let can_up = idx > 0 && valid_pair((elems[idx - 1], elems[idx]));
+    let can_down = idx + 1 < elems.len() && valid_pair((elems[idx], elems[idx + 1]));
+    (can_up, can_down)
 }
 
 /// Moves `span` up or down within its innermost enclosing `children: [...]` list.
@@ -3274,5 +3352,19 @@ class ListDemo extends StatelessWidget {
             let wrapped = wrap_with_widget(src, &first_span, kind);
             assert!(!wrapped.is_empty(), "empty wrap for {:?}", kind);
         }
+
+        for kind in WrapKind::ALL
+            .into_iter()
+            .chain([WrapKind::BlocBuilder, WrapKind::Consumer])
+        {
+            assert_eq!(WrapKind::from_id(kind.id()), Some(kind));
+        }
+        assert_eq!(WrapKind::from_id("unknown"), None);
+
+        assert_eq!(can_move_widget_in_children(src, &first_span), (false, true));
+        assert_eq!(can_move_widget_in_children(src, &second_span), (true, true));
+        let third_span = widget_at_cursor(src, TextPos::new(9, 16)).unwrap();
+        assert_eq!(can_move_widget_in_children(src, &third_span), (true, false));
+        assert_eq!(can_move_widget_in_children(src, &col_span), (false, false));
     }
 }

@@ -6,10 +6,11 @@ use dart_core::flutter_catalog::{
     format_color_presentations,
 };
 use dart_core::flutter_widgets::{
-    ExtractError, MoveDirection, WrapKind, can_extract_flutter_widget, closing_labels,
-    convert_stateful_to_stateless, convert_stateless_to_stateful, extract_flutter_widget,
-    move_widget_in_children, remove_widget_wrapper, swap_row_column, widget_at_cursor,
-    wrap_with_custom_widget, wrap_with_widget,
+    ExtractError, MoveDirection, WrapKind, can_extract_flutter_widget,
+    can_move_widget_in_children, closing_labels, convert_stateful_to_stateless,
+    convert_stateless_to_stateful, extract_flutter_widget, move_widget_in_children,
+    remove_widget_wrapper, swap_row_column, widget_at_cursor, wrap_with_custom_widget,
+    wrap_with_widget,
 };
 use dart_core::pubspec::Pubspec;
 use openidea_plugin::diagnostics::DiagnosticsProvider;
@@ -426,23 +427,21 @@ impl Providers for crate::FlutterPlugin {
                 });
             }
 
-            for (dir, title) in [
-                (MoveDirection::Up, "Move widget up"),
-                (MoveDirection::Down, "Move widget down"),
+            let (can_up, can_down) = can_move_widget_in_children(&doc.text, &span);
+            for (allowed, dir_id, title) in [
+                (can_up, "up", "Move widget up"),
+                (can_down, "down", "Move widget down"),
             ] {
-                if let Some((move_span, move_text)) = move_widget_in_children(&doc.text, &span, dir) {
+                if allowed {
                     actions.push(CodeAction {
                         title: title.into(),
                         kind: Some("refactor".into()),
                         preferred: false,
-                        edits: vec![(
-                            doc.path.clone(),
-                            vec![TextEdit {
-                                range: to_range(move_span),
-                                text: move_text,
-                            }],
-                        )],
-                        data: None,
+                        edits: Vec::new(),
+                        data: Some(format!(
+                            "move:{dir_id}:{}:{}",
+                            selection.start.line, selection.start.character
+                        )),
                     });
                 }
             }
@@ -471,55 +470,38 @@ impl Providers for crate::FlutterPlugin {
                 data: Some(format!("wrap-custom:{}:{}", selection.start.line, selection.start.character)),
             });
 
-            for kind in WrapKind::ALL {
+            let push_wrap = |actions: &mut Vec<CodeAction>, kind: WrapKind, preferred: bool| {
                 actions.push(CodeAction {
                     title: kind.title().into(),
                     kind: Some("refactor".into()),
-                    preferred: matches!(kind, WrapKind::Container | WrapKind::Padding | WrapKind::Center),
-                    edits: vec![(
-                        doc.path.clone(),
-                        vec![TextEdit {
-                            range: to_range(span.span),
-                            text: wrap_with_widget(&doc.text, &span, kind),
-                        }],
-                    )],
-                    data: None,
+                    preferred,
+                    edits: Vec::new(),
+                    data: Some(format!(
+                        "wrap:{}:{}:{}",
+                        kind.id(),
+                        selection.start.line,
+                        selection.start.character
+                    )),
                 });
+            };
+
+            for kind in WrapKind::ALL {
+                push_wrap(
+                    &mut actions,
+                    kind,
+                    matches!(kind, WrapKind::Container | WrapKind::Padding | WrapKind::Center),
+                );
             }
 
             if let Some(spec) = self.cached_pubspec(&doc.path) {
                 if spec.dependency("flutter_bloc").is_some() {
-                    actions.push(CodeAction {
-                        title: WrapKind::BlocBuilder.title().into(),
-                        kind: Some("refactor".into()),
-                        preferred: false,
-                        edits: vec![(
-                            doc.path.clone(),
-                            vec![TextEdit {
-                                range: to_range(span.span),
-                                text: wrap_with_widget(&doc.text, &span, WrapKind::BlocBuilder),
-                            }],
-                        )],
-                        data: None,
-                    });
+                    push_wrap(&mut actions, WrapKind::BlocBuilder, false);
                 }
                 if spec.dependency("flutter_riverpod").is_some()
                     || spec.dependency("hooks_riverpod").is_some()
                     || spec.dependency("provider").is_some()
                 {
-                    actions.push(CodeAction {
-                        title: WrapKind::Consumer.title().into(),
-                        kind: Some("refactor".into()),
-                        preferred: false,
-                        edits: vec![(
-                            doc.path.clone(),
-                            vec![TextEdit {
-                                range: to_range(span.span),
-                                text: wrap_with_widget(&doc.text, &span, WrapKind::Consumer),
-                            }],
-                        )],
-                        data: None,
-                    });
+                    push_wrap(&mut actions, WrapKind::Consumer, false);
                 }
             }
         }
@@ -608,6 +590,40 @@ impl Providers for crate::FlutterPlugin {
                 vec![TextEdit {
                     range: to_range(span.span),
                     text: wrapped,
+                }],
+            )];
+        } else if let Some(rest) = data.strip_prefix("wrap:")
+            && let Some((kind_id, coords)) = rest.split_once(':')
+            && let Some(kind) = WrapKind::from_id(kind_id)
+            && let Some((line_s, col_s)) = coords.split_once(':')
+            && let (Ok(line), Ok(col)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
+            && let Some(span) = widget_at_cursor(&doc.text, TextPos::new(line, col))
+        {
+            let wrapped = wrap_with_widget(&doc.text, &span, kind);
+            action.edits = vec![(
+                doc.path.clone(),
+                vec![TextEdit {
+                    range: to_range(span.span),
+                    text: wrapped,
+                }],
+            )];
+        } else if let Some(rest) = data.strip_prefix("move:")
+            && let Some((dir_s, coords)) = rest.split_once(':')
+            && let Some(dir) = match dir_s {
+                "up" => Some(MoveDirection::Up),
+                "down" => Some(MoveDirection::Down),
+                _ => None,
+            }
+            && let Some((line_s, col_s)) = coords.split_once(':')
+            && let (Ok(line), Ok(col)) = (line_s.parse::<u32>(), col_s.parse::<u32>())
+            && let Some(span) = widget_at_cursor(&doc.text, TextPos::new(line, col))
+            && let Some((move_span, move_text)) = move_widget_in_children(&doc.text, &span, dir)
+        {
+            action.edits = vec![(
+                doc.path.clone(),
+                vec![TextEdit {
+                    range: to_range(move_span),
+                    text: move_text,
                 }],
             )];
         }
